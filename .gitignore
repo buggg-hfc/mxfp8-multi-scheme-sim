@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Compiled C/OpenMP acceleration artifacts
+*.so
+*.o
+*.dll
+*.dylib
+
+# Experiment outputs & large data files
+MXFP8_unified_experiments/
+dsv41_unbiasedness_out/
+*.npz
+*.npy
+*.pt
+*.pth
+*.xlsx
+*.zip
+*.tar.gz
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
