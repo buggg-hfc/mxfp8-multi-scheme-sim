@@ -13,8 +13,22 @@ from mxfp8_quant import (
     tile_scales_to_fp32,
     validate_tensor_scale,
 )
-from mxfp8_unified_arch_sim import A5_GROUP_SIZE, ArchConfig, BLOCK_K
+from mxfp8_unified_arch_sim import (
+    A5_GROUP_SIZE,
+    ArchConfig,
+    BLOCK_K,
+    _ZERO_EXP,
+    default_a5_config,
+    default_b200_config,
+    default_deepseek_v3_a5_config,
+    default_deepseek_v3_config,
+    default_h100_config,
+)
 from mxfp8_unified_numeric import (
+    INPUT_LUTS,
+    _decode_c_fp32,
+    _shift_rz,
+    _to_fp32,
     round_integer_to_fp22,
     round_integer_to_fp32,
     shift_magnitude,
@@ -154,9 +168,11 @@ def _rounding_detail(total, grid, rnd_mode, c_format):
     }
 
 
-def simulate_one_output(a_codes, a_scale, b_codes, b_scale, config=ArchConfig(), focus_block=0, *,
+def simulate_one_output(a_codes, a_scale, b_codes, b_scale, config=None, focus_block=0, *,
                         fp8_format="e4m3"):
     """Scheme 1 (h100_tensor_fp8): independent scalar path."""
+    if config is None:
+        config = default_h100_config()
     fmt = canonical_fp8_format(fp8_format)
     a_codes, b_codes = np.asarray(a_codes), np.asarray(b_codes)
     K = a_codes.size
@@ -225,9 +241,11 @@ def simulate_one_output(a_codes, a_scale, b_codes, b_scale, config=ArchConfig(),
 
 
 def simulate_one_deepseek_v3_output(a_codes, a_tile_scales, b_codes, b_tile_scales,
-                                    config=ArchConfig(scheme="deepseek_v3_fp8"), focus_block=0, *,
+                                    config=None, focus_block=0, *,
                                     fp8_format="e4m3"):
     """Scheme 2 (deepseek_v3_fp8): independent scalar path."""
+    if config is None:
+        config = default_deepseek_v3_config()
     fmt = canonical_fp8_format(fp8_format)
     tile_k = config.tile_k
     a_codes, b_codes = np.asarray(a_codes), np.asarray(b_codes)
@@ -299,9 +317,11 @@ def simulate_one_deepseek_v3_output(a_codes, a_tile_scales, b_codes, b_tile_scal
 
 
 def simulate_one_b200_output(a_codes, a_scale_codes, b_codes, b_scale_codes,
-                             config=ArchConfig(scheme="b200_mxfp8", scale_format="e8m0", align_frac_bits=25),
+                             config=None,
                              focus_block=0, *, fp8_format="e4m3"):
     """Scheme 4 (b200_mxfp8): independent scalar path."""
+    if config is None:
+        config = default_b200_config()
     fmt = canonical_fp8_format(fp8_format)
     a_codes, b_codes = np.asarray(a_codes), np.asarray(b_codes)
     K = a_codes.size
@@ -366,16 +386,22 @@ def _scalar_a5_block32(a_codes, b_codes, start, se, C, config, fmt, *, capture_f
     for g in range(2):
         g_start = start + g * A5_GROUP_SIZE
         items = []
+        group_exact = Fraction(0)
+        has_nonzero = False
         for idx in range(A5_GROUP_SIZE):
             M6, E6, factors = multiply_one_element(a_codes[g_start + idx], b_codes[g_start + idx], fmt)
             mag = abs(M6)
+            if mag != 0:
+                has_nonzero = True
             E = E6 + se
             high = mag >= 128
             P7 = mag if high else (mag << 1)
             if high:
                 E += 1
             signed_p7 = -P7 if M6 < 0 else P7
-            block_exact += signed_p7 * power_of_two(E - 7)
+            exact_term = signed_p7 * power_of_two(E - 7)
+            block_exact += exact_term
+            group_exact += exact_term
             items.append((signed_p7, E, factors, idx, g_start + idx))
         cands = [E for signed_p7, E, _, _, _ in items if config.zero_participates_in_intra_alignment or signed_p7 != 0]
         e_max = max(cands) if cands else 0
@@ -398,18 +424,28 @@ def _scalar_a5_block32(a_codes, b_codes, start, se, C, config, fmt, *, capture_f
                         "common_E": e_max, "grid_lsb_exponent": g_lsb,
                         "shift": shift, "lost_bits": lost, "aligned_M": am,
                     })
-        group_results.append((g_M, g_lsb, e_max))
+        if g_M != 0:
+            zero_reason = "non_zero"
+        elif not has_nonzero:
+            zero_reason = "empty_no_nonzero_product"
+        elif group_exact == 0:
+            zero_reason = "canceled_to_zero"
+        else:
+            zero_reason = "truncated_to_zero"
+        group_results.append((g_M, g_lsb, e_max, has_nonzero, zero_reason))
 
-    (M0, lsb0, e0), (M1, lsb1, e1) = group_results
+    (M0, lsb0, e0, nz0, reason0), (M1, lsb1, e1, nz1, reason1) = group_results
     if config.group_alignment == "normalize":
         base0 = (lsb0 + abs(M0).bit_length() - 1 - 4) if M0 else e0
         base1 = (lsb1 + abs(M1).bit_length() - 1 - 4) if M1 else e1
     else:
         base0, base1 = e0, e1
+    has_exp0 = nz0 or config.zero_participates_in_intra_alignment
+    has_exp1 = nz1 or config.zero_participates_in_intra_alignment
     inter_cands = []
-    if M0 != 0 or config.zero_participates_in_group_alignment:
+    if M0 != 0 or (config.zero_participates_in_group_alignment and has_exp0):
         inter_cands.append(base0)
-    if M1 != 0 or config.zero_participates_in_group_alignment:
+    if M1 != 0 or (config.zero_participates_in_group_alignment and has_exp1):
         inter_cands.append(base1)
     E_max = max(inter_cands) if inter_cands else 0
     if f1 is None:
@@ -424,15 +460,17 @@ def _scalar_a5_block32(a_codes, b_codes, start, se, C, config, fmt, *, capture_f
 
     c_before = C
     if config.bypass_c_when_partial_zero and p_M == 0:
+        c_bypassed = True
         c_grid = p_lsb
         total_c = 0
         C_after = C
     else:
+        c_bypassed = False
         c_M, c_E = fp32_to_s1p23(C)
         c_lsb = c_E - 23 if c_M else 0
         if config.c_rounding != "single_rne" and fc is not None:
             c_rnd = "rz" if config.c_rounding == "align_rtz_then_rne" else "rne"
-            c_base = (c_E - 5 if config.c_rounding == "align_then_rne" else c_E) if c_M else 0
+            c_base = (c_E + config.effective_c_base_exp_offset()) if c_M else 0
             c_cands = []
             if p_M != 0:
                 c_cands.append(E_max)
@@ -453,15 +491,19 @@ def _scalar_a5_block32(a_codes, b_codes, start, se, C, config, fmt, *, capture_f
 
     return {
         "C_before": c_before, "C_after": C_after, "E_max": E_max,
-        "grid": c_grid, "total_c": total_c, "block_exact": block_exact,
-        "operands": focus_operands,
+        "grid": c_grid, "total_c": total_c, "c_bypassed": c_bypassed,
+        "group0_has_nonzero": nz0, "group1_has_nonzero": nz1,
+        "group0_zero_reason": reason0, "group1_zero_reason": reason1,
+        "block_exact": block_exact, "operands": focus_operands,
     }
 
 
 def simulate_one_a5_output(a_codes, a_scale_codes, b_codes, b_scale_codes,
-                           config=ArchConfig(scheme="a5_mxfp8", scale_format="e8m0"),
+                           config=None,
                            focus_block=0, *, fp8_format="e4m3"):
     """Scheme 4 (a5_mxfp8): independent Python-int scalar path matching A5 mxfp8_arch_sim."""
+    if config is None:
+        config = default_a5_config()
     fmt = canonical_fp8_format(fp8_format)
     a_codes, b_codes = np.asarray(a_codes), np.asarray(b_codes)
     K = a_codes.size
@@ -491,6 +533,11 @@ def simulate_one_a5_output(a_codes, a_scale_codes, b_codes, b_scale_codes,
         record = {
             "block_index": block, "k_start": start, "scale_e": se, "E_max": step["E_max"],
             "grid_lsb_exponent": step["grid"], "sum_M": step["total_c"],
+            "c_bypassed": step["c_bypassed"],
+            "group0_has_nonzero": step["group0_has_nonzero"],
+            "group1_has_nonzero": step["group1_has_nonzero"],
+            "group0_zero_reason": step["group0_zero_reason"],
+            "group1_zero_reason": step["group1_zero_reason"],
             "C_before": float(c_before), "C_after": float(C),
             "C_before_bits": f"0x{c_before.view(np.uint32):08X}",
             "C_after_bits": f"0x{C.view(np.uint32):08X}",
@@ -512,9 +559,11 @@ def simulate_one_a5_output(a_codes, a_scale_codes, b_codes, b_scale_codes,
 
 
 def simulate_one_deepseek_v3_a5_output(a_codes, a_tile_scales, b_codes, b_tile_scales,
-                                       config=ArchConfig(scheme="deepseek_v3_a5"), focus_block=0, *,
+                                       config=None, focus_block=0, *,
                                        fp8_format="e4m3"):
     """Scheme 3 (deepseek_v3_a5): independent Python-int scalar path (128-tile A5 FP32 + inter-tile FP32)."""
+    if config is None:
+        config = default_deepseek_v3_a5_config()
     fmt = canonical_fp8_format(fp8_format)
     tile_k = config.tile_k
     a_codes, b_codes = np.asarray(a_codes), np.asarray(b_codes)
@@ -554,6 +603,11 @@ def simulate_one_deepseek_v3_a5_output(a_codes, a_tile_scales, b_codes, b_tile_s
                 "tile_index": tile_idx, "sub_block_index": sub, "block_index": block,
                 "k_start": start, "E_max": step["E_max"],
                 "grid_lsb_exponent": step["grid"], "sum_M": step["total_c"],
+                "c_bypassed": step["c_bypassed"],
+                "group0_has_nonzero": step["group0_has_nonzero"],
+                "group1_has_nonzero": step["group1_has_nonzero"],
+                "group0_zero_reason": step["group0_zero_reason"],
+                "group1_zero_reason": step["group1_zero_reason"],
                 "C_before": float(c_before), "C_after": float(c_tile),
                 "C_before_bits": f"0x{c_before.view(np.uint32):08X}",
                 "C_after_bits": f"0x{c_tile.view(np.uint32):08X}",
@@ -581,4 +635,108 @@ def simulate_one_deepseek_v3_a5_output(a_codes, a_tile_scales, b_codes, b_tile_s
         "accumulator_format": f"A5_FP32_tile{tile_k}_FP32_inter",
         "ref_exact": exact_sum, "error_exact": Fraction.from_float(float(acc_fp32)) - exact_sum,
         "focus_trace": focus_trace, "block_history": history,
+    }
+
+
+def diagnose_b200_zero_alignment(A_fp8, A_sc, B_fp8, B_sc, config=None, *, fp8_format="e4m3"):
+    """诊断 B200 MXFP8 路径中全零块与零乘积抬高 common_E 并改变/清空旧 C 的统计信息。"""
+    if config is None:
+        config = default_b200_config()
+    if config.align_frac_bits is None:
+        raise ValueError("diagnose_b200_zero_alignment 仅适用于有限对阶位宽 P（align_frac_bits 非 None）")
+    fmt = canonical_fp8_format(fp8_format)
+    A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
+    M, K = A_fp8.shape
+    N = B_fp8.shape[1]
+    num_blocks = K // BLOCK_K
+    A_e = decode_e8m0_exponents(A_sc)
+    B_e = decode_e8m0_exponents(B_sc)
+    m3, exp, _ = INPUT_LUTS[fmt]
+    a_m, b_m = m3[A_fp8], m3[B_fp8]
+    a_e, b_e = exp[A_fp8], exp[B_fp8]
+
+    left_blocks = a_m.reshape(M, num_blocks, BLOCK_K)
+    right_blocks = b_m.reshape(num_blocks, BLOCK_K, N)
+    left_zero_cnt = int(np.count_nonzero(np.all(left_blocks == 0, axis=2)))
+    right_zero_cnt = int(np.count_nonzero(np.all(right_blocks == 0, axis=1)))
+    left_total = M * num_blocks
+    right_total = num_blocks * N
+
+    P = config.align_frac_bits
+    total_evals = M * N * num_blocks
+    raised_count = 0
+    raised_delta_sum = 0
+    raised_max_delta = 0
+    all_zero_prod_count = 0
+    changed_c_count = 0
+    zeroed_c_count = 0
+
+    tile_rows = max(1, min(M, 32 * 1024**2 // max(32 * N * 8 * 4, 1)))
+    for row_lo in range(0, M, tile_rows):
+        row_hi = min(row_lo + tile_rows, M)
+        bits = np.zeros((row_hi - row_lo, N), dtype=np.uint32)
+        for block in range(num_blocks):
+            lo, hi = block * BLOCK_K, (block + 1) * BLOCK_K
+            scale_e = (A_e[row_lo:row_hi, block, None].astype(np.int64)
+                       + B_e[block, None, :].astype(np.int64))
+            product = a_m[row_lo:row_hi, lo:hi, None] * b_m[None, lo:hi, :]
+            exponent = (a_e[row_lo:row_hi, lo:hi, None] + b_e[None, lo:hi, :]
+                        + scale_e[:, None, :])
+            C, c_lsb, c_E = _decode_c_fp32(bits)
+            c_cand = c_E if config.include_zero_in_c_alignment else np.where(C != 0, c_E, _ZERO_EXP)
+
+            cand_no_zero = np.where(product != 0, exponent, _ZERO_EXP)
+            common_no_zero = np.maximum(np.max(cand_no_zero, axis=1), c_cand)
+            has_ref_exp = common_no_zero != _ZERO_EXP
+            common_no_zero_eff = np.where(has_ref_exp, common_no_zero, 0)
+
+            cand_actual = exponent if config.zero_participates_in_alignment else cand_no_zero
+            common_actual = np.maximum(np.max(cand_actual, axis=1), c_cand)
+            common_actual_eff = np.where(common_actual == _ZERO_EXP, 0, common_actual)
+
+            raised_mask = has_ref_exp & (common_actual_eff > common_no_zero_eff)
+            if np.any(raised_mask):
+                deltas = common_actual_eff[raised_mask] - common_no_zero_eff[raised_mask]
+                raised_count += int(deltas.size)
+                raised_delta_sum += int(deltas.sum())
+                raised_max_delta = max(raised_max_delta, int(deltas.max()))
+
+            grid = common_actual_eff - P
+            aligned = _shift_rz(product, exponent - 6 - grid[:, None, :])
+            aligned_c = _shift_rz(C, c_lsb - grid)
+            total = aligned.sum(axis=1, dtype=np.int64) + aligned_c
+            new_bits = _to_fp32(total, grid, rounding=config.fp32_rounding)
+
+            all_zero_prod = np.all(product == 0, axis=1)
+            all_zero_prod_count += int(np.count_nonzero(all_zero_prod))
+            old_nz = (bits & np.uint32(0x7FFFFFFF)) != 0
+            new_zero = (new_bits & np.uint32(0x7FFFFFFF)) == 0
+            changed_mask = all_zero_prod & (new_bits != bits) & old_nz
+            if np.any(changed_mask):
+                changed_c_count += int(np.count_nonzero(changed_mask))
+                zeroed_c_count += int(np.count_nonzero(changed_mask & new_zero))
+            bits = new_bits
+
+    return {
+        "M": M,
+        "N": N,
+        "K": K,
+        "num_blocks": num_blocks,
+        "zero_participates_in_alignment": config.zero_participates_in_alignment,
+        "include_zero_in_c_alignment": config.include_zero_in_c_alignment,
+        "fp32_rounding": config.fp32_rounding,
+        "left_zero_block_count": left_zero_cnt,
+        "left_zero_block_total": left_total,
+        "left_zero_block_pct": 100.0 * left_zero_cnt / left_total if left_total else 0.0,
+        "right_zero_block_count": right_zero_cnt,
+        "right_zero_block_total": right_total,
+        "right_zero_block_pct": 100.0 * right_zero_cnt / right_total if right_total else 0.0,
+        "total_block_evals": total_evals,
+        "zero_prod_raised_common_e_count": raised_count,
+        "zero_prod_raised_common_e_sum_delta": raised_delta_sum,
+        "zero_prod_raised_common_e_max_delta": raised_max_delta,
+        "zero_prod_raised_common_e_mean_delta": (raised_delta_sum / raised_count) if raised_count else 0.0,
+        "all_zero_prod_block_count": all_zero_prod_count,
+        "all_zero_prod_block_changed_c_count": changed_c_count,
+        "all_zero_prod_block_zeroed_c_count": zeroed_c_count,
     }

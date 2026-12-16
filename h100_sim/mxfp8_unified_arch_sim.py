@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 import numpy as np
 
 from mxfp8_quant import (
@@ -33,6 +34,7 @@ from mxfp8_quant import (
     SCALE_BLOCK_SIZE,
     canonical_fp8_format,
     canonical_scale_format,
+    canonical_zero_block_scale_mode,
     decode_e8m0_exponents,
     decode_fp8_values,
     tile_scales_to_fp32,
@@ -151,21 +153,24 @@ def scheme_display_info(config: ArchConfig, fp8_format: str, case: str | None = 
 
 @dataclass(frozen=True)
 class ArchConfig:
-    align_frac_bits: int | None = 13
+    # None 表示精确对阶，须与未指定位宽的情况区分。
+    align_frac_bits: int | None | Literal["auto"] = "auto"
     zero_participates_in_alignment: bool = True
-    include_zero_in_c_alignment: bool = True
+    include_zero_in_c_alignment: bool = False
     fp22_rounding: str = "rne"
     # 多方案扩展字段（默认值 100% 兼容旧版 h100_tensor_fp8）
     scheme: str = "h100_tensor_fp8"
-    scale_format: str = "fp32"
+    scale_format: str = "auto"
     tile_k: int = DEEPSEEK_TILE_SIZE
     fp32_rounding: str = "rne"
+    zero_block_scale_mode: str = "legacy_0x7f"
     # A5 三级微架构专属字段
     intra_frac_bits: int | None = 18
     inter_frac_bits: int | None = 23
     c_align_frac_bits: int | None = 23
     group_alignment: str = "preserve"
     c_rounding: str = "align_rtz_then_rne"
+    c_base_exp_offset: int | None = None  # None 兼容旧口径（align_then_rne 用 -5，其余用 0）；显式整数独立控制 c_base = c_E + offset
     zero_participates_in_intra_alignment: bool = True
     zero_participates_in_group_alignment: bool = True
     bypass_c_when_partial_zero: bool = True
@@ -173,6 +178,10 @@ class ArchConfig:
     def __post_init__(self):
         if self.scheme not in SCHEMES:
             raise ValueError(f"scheme must be one of {SCHEMES}, got {self.scheme!r}")
+        if self.align_frac_bits == "auto":
+            object.__setattr__(self, "align_frac_bits", 25 if self.scheme == "b200_mxfp8" else 13)
+        if self.scale_format == "auto":
+            object.__setattr__(self, "scale_format", "e8m0" if self.scheme in ("a5_mxfp8", "b200_mxfp8") else "fp32")
         for name in ("align_frac_bits", "intra_frac_bits", "inter_frac_bits", "c_align_frac_bits"):
             val = getattr(self, name)
             if val is not None and (isinstance(val, bool) or not isinstance(val, int) or not 0 <= val <= 40):
@@ -192,6 +201,8 @@ class ArchConfig:
             raise ValueError("fp32_rounding must be rne / rz")
         sfmt = canonical_scale_format(self.scale_format)
         object.__setattr__(self, "scale_format", sfmt)
+        zmode = canonical_zero_block_scale_mode(self.zero_block_scale_mode)
+        object.__setattr__(self, "zero_block_scale_mode", zmode)
         if self.scheme == "h100_tensor_fp8" and sfmt != "fp32":
             raise ValueError("h100_tensor_fp8 requires scale_format='fp32'")
         if self.scheme in ("a5_mxfp8", "b200_mxfp8") and sfmt != "e8m0":
@@ -202,11 +213,117 @@ class ArchConfig:
             raise ValueError("group_alignment must be preserve / normalize")
         if self.c_rounding not in ("single_rne", "align_then_rne", "align_rtz_then_rne"):
             raise ValueError("c_rounding must be single_rne / align_then_rne / align_rtz_then_rne")
+        if self.c_base_exp_offset is not None and (
+            isinstance(self.c_base_exp_offset, bool)
+            or not isinstance(self.c_base_exp_offset, int)
+            or not -32 <= self.c_base_exp_offset <= 32
+        ):
+            raise ValueError("c_base_exp_offset must be None or an integer in -32..32")
+
+    def effective_c_base_exp_offset(self) -> int:
+        if self.c_base_exp_offset is not None:
+            return int(self.c_base_exp_offset)
+        return -5 if self.c_rounding == "align_then_rne" else 0
 
     def width_label(self):
         if self.scheme in ("a5_mxfp8", "deepseek_v3_a5"):
             return format_a5_width_label(self.intra_frac_bits, self.inter_frac_bits, self.c_align_frac_bits)
         return self.align_frac_bits
+
+
+def default_h100_config(**overrides) -> ArchConfig:
+    params = dict(
+        scheme="h100_tensor_fp8",
+        scale_format="fp32",
+        align_frac_bits=13,
+        zero_participates_in_alignment=True,
+        include_zero_in_c_alignment=False,
+        fp22_rounding="rne",
+    )
+    params.update(overrides)
+    return ArchConfig(**params)
+
+
+def default_deepseek_v3_config(**overrides) -> ArchConfig:
+    params = dict(
+        scheme="deepseek_v3_fp8",
+        scale_format="fp32",
+        tile_k=DEEPSEEK_TILE_SIZE,
+        align_frac_bits=13,
+        zero_participates_in_alignment=True,
+        include_zero_in_c_alignment=False,
+        fp22_rounding="rne",
+    )
+    params.update(overrides)
+    return ArchConfig(**params)
+
+
+def default_deepseek_v3_a5_config(**overrides) -> ArchConfig:
+    params = dict(
+        scheme="deepseek_v3_a5",
+        scale_format="fp32",
+        tile_k=DEEPSEEK_TILE_SIZE,
+        intra_frac_bits=18,
+        inter_frac_bits=23,
+        c_align_frac_bits=23,
+        group_alignment="preserve",
+        c_rounding="align_rtz_then_rne",
+        c_base_exp_offset=None,
+        zero_participates_in_intra_alignment=True,
+        zero_participates_in_group_alignment=True,
+        bypass_c_when_partial_zero=True,
+        include_zero_in_c_alignment=False,
+    )
+    params.update(overrides)
+    return ArchConfig(**params)
+
+
+def default_a5_config(**overrides) -> ArchConfig:
+    params = dict(
+        scheme="a5_mxfp8",
+        scale_format="e8m0",
+        zero_block_scale_mode="legacy_0x7f",
+        intra_frac_bits=18,
+        inter_frac_bits=23,
+        c_align_frac_bits=23,
+        group_alignment="preserve",
+        c_rounding="align_rtz_then_rne",
+        c_base_exp_offset=None,
+        zero_participates_in_intra_alignment=True,
+        zero_participates_in_group_alignment=True,
+        bypass_c_when_partial_zero=True,
+        include_zero_in_c_alignment=False,
+    )
+    params.update(overrides)
+    return ArchConfig(**params)
+
+
+def default_b200_config(**overrides) -> ArchConfig:
+    params = dict(
+        scheme="b200_mxfp8",
+        scale_format="e8m0",
+        zero_block_scale_mode="legacy_0x7f",
+        align_frac_bits=25,
+        zero_participates_in_alignment=True,
+        include_zero_in_c_alignment=False,
+        fp32_rounding="rne",
+    )
+    params.update(overrides)
+    return ArchConfig(**params)
+
+
+def default_arch_config(scheme: str = "h100_tensor_fp8", **overrides) -> ArchConfig:
+    """按方案返回与正式实验一致的统一默认 ArchConfig（支持显式覆盖任意字段）。"""
+    factories = {
+        "h100_tensor_fp8": default_h100_config,
+        "deepseek_v3_fp8": default_deepseek_v3_config,
+        "deepseek_v3_a5": default_deepseek_v3_a5_config,
+        "a5_mxfp8": default_a5_config,
+        "b200_mxfp8": default_b200_config,
+    }
+    if scheme not in factories:
+        raise ValueError(f"scheme must be one of {SCHEMES}, got {scheme!r}")
+    return factories[scheme](**overrides)
 
 
 def _exact_block_dot(a_units, b_units):
@@ -310,8 +427,10 @@ def _unified32_fp22_step(a_blk, b_blk, a_m_blk, b_m_blk, a_e_blk, b_e_blk, units
     return _to_fp22(total, grid, rounding=config.fp22_rounding)
 
 
-def _simulate_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(), *,
+def _simulate_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=None, *,
                         fp8_format="e4m3", restore_scale=True):
+    if config is None:
+        config = default_h100_config()
     fmt = canonical_fp8_format(fp8_format)
     sa, sb = validate_tensor_scale(A_sc), validate_tensor_scale(B_sc)
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
@@ -338,7 +457,7 @@ def _simulate_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(), *,
     return internal.astype(np.float64) * (float(sa) * float(sb)) if restore_scale else internal
 
 
-def simulate_matmul(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(), *,
+def simulate_matmul(A_fp8, A_sc, B_fp8, B_sc, config=None, *,
                     fp8_format="e4m3", restore_scale=True):
     """Scheme 1 (h100_tensor_fp8): A[M,K] @ B[K,N]; one positive FP32 scale per entire input matrix.
 
@@ -346,6 +465,8 @@ def simulate_matmul(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(), *,
     restore_scale=False returns the internal FP22 values in exact FP32 containers.
     Row tiling never changes K order or the 32-term writeback interval.
     """
+    if config is None:
+        config = default_h100_config()
     fmt = canonical_fp8_format(fp8_format)
     sa, sb = validate_tensor_scale(A_sc), validate_tensor_scale(B_sc)
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
@@ -365,8 +486,10 @@ def simulate_matmul(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(), *,
 
 
 def _simulate_deepseek_v3_matmul_py(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block_n,
-                                    config=ArchConfig(scheme="deepseek_v3_fp8"), *,
+                                    config=None, *,
                                     fp8_format="e4m3", orig_shape=None):
+    if config is None:
+        config = default_deepseek_v3_config()
     fmt = canonical_fp8_format(fp8_format)
     tile_k = config.tile_k
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
@@ -415,7 +538,7 @@ def _simulate_deepseek_v3_matmul_py(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block
 
 
 def simulate_deepseek_v3_matmul(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block_n,
-                                config=ArchConfig(scheme="deepseek_v3_fp8"), *,
+                                config=None, *,
                                 fp8_format="e4m3", orig_shape=None):
     """Scheme 2 (deepseek_v3_fp8): 128-tile 内 4x32 FP22 累加，tile 间乘 scale 后用标准 FP32 累加。
 
@@ -423,6 +546,8 @@ def simulate_deepseek_v3_matmul(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block_n,
     orig_shape=(M_orig, N_orig) 指定有效输出区，不计算多余的 padding 输出行/列。
     返回标准 IEEE-754 FP32 矩阵 [M_orig, N_orig]。
     """
+    if config is None:
+        config = default_deepseek_v3_config()
     fmt = canonical_fp8_format(fp8_format)
     tile_k = config.tile_k
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
@@ -478,7 +603,7 @@ def _a5_add_aligned_c_active(partial_M, partial_lsb, partial_e, C_bits, config):
 
     rounding = "rz" if config.c_rounding == "align_rtz_then_rne" else "rne"
     C, c_lsb, c_E = _decode_c_fp32(C_bits)
-    c_base = c_E - 5 if config.c_rounding == "align_then_rne" else c_E
+    c_base = c_E + config.effective_c_base_exp_offset()
     c_base = np.where(C != 0, c_base, 0)
     common_E = np.maximum(
         np.where(partial_M != 0, partial_e, _ZERO_EXP),
@@ -512,9 +637,10 @@ def _a5_add_aligned_c_active(partial_M, partial_lsb, partial_e, C_bits, config):
 
 
 def _a5_group_step1(a_blk, b_blk, a_m_blk, b_m_blk, a_e_blk, b_e_blk, units, fmt, scale_e, config):
-    """A5 16-element intra-group step: returns (M, lsb, e_max)."""
+    """A5 16-element intra-group step: returns (M, lsb, e_max, has_nonzero_product)."""
     product_s2p6 = a_m_blk[:, :, None] * b_m_blk[None, :, :]
     mag = np.abs(product_s2p6)
+    has_nonzero = np.any(mag != 0, axis=1)
     exponent = a_e_blk[:, :, None] + b_e_blk[None, :, :] + scale_e[:, None, :]
     high = mag >= 128
     P7 = np.where(high, mag, mag << 1)
@@ -528,7 +654,7 @@ def _a5_group_step1(a_blk, b_blk, a_m_blk, b_m_blk, a_e_blk, b_e_blk, units, fmt
     if f0 is None:
         exact_m = _exact_block_dot(units[a_blk], units[b_blk])
         exact_lsb = scale_e + 2 * FP8_UNIT_EXPONENTS[fmt]
-        return exact_m, exact_lsb, e_max
+        return exact_m, exact_lsb, e_max, has_nonzero
 
     shift = exponent - 7 - e_max[:, None, :] + f0
     signed_p7 = np.where(product_s2p6 < 0, -P7, P7)
@@ -536,10 +662,10 @@ def _a5_group_step1(a_blk, b_blk, a_m_blk, b_m_blk, a_e_blk, b_e_blk, units, fmt
     total = F.sum(axis=1, dtype=np.int64)
     if np.any(np.abs(F) >= (1 << (1 + f0))) or np.any(np.abs(total) >= (1 << (5 + f0))):
         raise AssertionError("A5 组内数值超出 S1/S5 幅值位宽")
-    return total, e_max - f0, e_max
+    return total, e_max - f0, e_max, has_nonzero
 
 
-def _a5_combine_two_groups(M0, lsb0, e0, M1, lsb1, e1, config):
+def _a5_combine_two_groups(M0, lsb0, e0, M1, lsb1, e1, config, *, has_nz0=None, has_nz1=None):
     """A5 Step 2: align two 16-element groups -> (partial_M, partial_lsb, E_max)."""
     if config.group_alignment == "normalize":
         base0 = np.where(M0 != 0, lsb0 + _bit_length(np.abs(M0)) - 1 - 4, e0)
@@ -547,9 +673,13 @@ def _a5_combine_two_groups(M0, lsb0, e0, M1, lsb1, e1, config):
     else:
         base0, base1 = e0, e1
     include = config.zero_participates_in_group_alignment
+    # 仅在半组确实产生有效对阶指数时（含非零乘积，或开启组内零乘积参与）才允许零和组参与组间选阶，
+    # 避免关闭组内零乘积选阶时，空 16 项组的哨兵回填值 0 抬高公共指数。
+    has_exp0 = True if has_nz0 is None else (has_nz0 | config.zero_participates_in_intra_alignment)
+    has_exp1 = True if has_nz1 is None else (has_nz1 | config.zero_participates_in_intra_alignment)
     E_max = np.maximum(
-        np.where((M0 != 0) | include, base0, _ZERO_EXP),
-        np.where((M1 != 0) | include, base1, _ZERO_EXP),
+        np.where((M0 != 0) | (include & has_exp0), base0, _ZERO_EXP),
+        np.where((M1 != 0) | (include & has_exp1), base1, _ZERO_EXP),
     )
     E_max = np.where(E_max == _ZERO_EXP, 0, E_max)
 
@@ -599,8 +729,10 @@ def _a5_combine_two_groups(M0, lsb0, e0, M1, lsb1, e1, config):
     return out, target_lsb, E_max
 
 
-def _simulate_a5_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(scheme="a5_mxfp8", scale_format="e8m0"), *,
+def _simulate_a5_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=None, *,
                            fp8_format="e4m3"):
+    if config is None:
+        config = default_a5_config()
     fmt = canonical_fp8_format(fp8_format)
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
     M, K = A_fp8.shape
@@ -640,19 +772,21 @@ def _simulate_a5_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(scheme="a
                     bits = _add_exact_c_fp32(partial, p_lsb, bits, rounding="rne")
                 continue
 
-            M0, lsb0, e0 = _a5_group_step1(
+            M0, lsb0, e0, nz0 = _a5_group_step1(
                 A_fp8[row_lo:row_hi, lo:mid], B_fp8[lo:mid, :],
                 a_m[row_lo:row_hi, lo:mid], b_m[lo:mid, :],
                 a_e[row_lo:row_hi, lo:mid], b_e[lo:mid, :],
                 units, fmt, scale_e, config,
             )
-            M1, lsb1, e1 = _a5_group_step1(
+            M1, lsb1, e1, nz1 = _a5_group_step1(
                 A_fp8[row_lo:row_hi, mid:hi], B_fp8[mid:hi, :],
                 a_m[row_lo:row_hi, mid:hi], b_m[mid:hi, :],
                 a_e[row_lo:row_hi, mid:hi], b_e[mid:hi, :],
                 units, fmt, scale_e, config,
             )
-            partial_M, partial_lsb, E_max = _a5_combine_two_groups(M0, lsb0, e0, M1, lsb1, e1, config)
+            partial_M, partial_lsb, E_max = _a5_combine_two_groups(
+                M0, lsb0, e0, M1, lsb1, e1, config, has_nz0=nz0, has_nz1=nz1
+            )
             bits = _a5_add_aligned_c(partial_M, partial_lsb, E_max, bits, config)
         # 规范化 -0.0 -> +0.0，与 A5 Python 任意精度整数输出位模式严格一致。
         bits = np.where((bits & np.uint32(0x7FFFFFFF)) == 0, np.uint32(0), bits)
@@ -660,9 +794,11 @@ def _simulate_a5_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(scheme="a
     return output_bits.view(np.float32)
 
 
-def simulate_a5_matmul(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(scheme="a5_mxfp8", scale_format="e8m0"), *,
+def simulate_a5_matmul(A_fp8, A_sc, B_fp8, B_sc, config=None, *,
                        fp8_format="e4m3"):
     """Scheme 3 (a5_mxfp8): MXFP8 + A5 三级微架构（16 项组内 -> 2 组间 -> 加 FP32 C -> FP32 RNE）。"""
+    if config is None:
+        config = default_a5_config()
     fmt = canonical_fp8_format(fp8_format)
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
     if A_fp8.ndim != 2 or B_fp8.ndim != 2:
@@ -684,8 +820,10 @@ def simulate_a5_matmul(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(scheme="a5_mx
 
 
 def _simulate_deepseek_v3_a5_matmul_py(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block_n,
-                                       config=ArchConfig(scheme="deepseek_v3_a5"), *,
+                                       config=None, *,
                                        fp8_format="e4m3", orig_shape=None):
+    if config is None:
+        config = default_deepseek_v3_a5_config()
     fmt = canonical_fp8_format(fp8_format)
     tile_k = config.tile_k
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
@@ -738,19 +876,21 @@ def _simulate_deepseek_v3_a5_matmul_py(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_bl
                         c_tile_bits = _add_exact_c_fp32(partial, p_lsb, c_tile_bits, rounding="rne")
                     continue
 
-                M0, lsb0, e0 = _a5_group_step1(
+                M0, lsb0, e0, nz0 = _a5_group_step1(
                     a_view[row_lo:row_hi, lo:mid], b_view[lo:mid, :],
                     a_m[row_lo:row_hi, lo:mid], b_m[lo:mid, :],
                     a_e[row_lo:row_hi, lo:mid], b_e[lo:mid, :],
                     units, fmt, scale_e, config,
                 )
-                M1, lsb1, e1 = _a5_group_step1(
+                M1, lsb1, e1, nz1 = _a5_group_step1(
                     a_view[row_lo:row_hi, mid:hi], b_view[mid:hi, :],
                     a_m[row_lo:row_hi, mid:hi], b_m[mid:hi, :],
                     a_e[row_lo:row_hi, mid:hi], b_e[mid:hi, :],
                     units, fmt, scale_e, config,
                 )
-                partial_M, partial_lsb, E_max = _a5_combine_two_groups(M0, lsb0, e0, M1, lsb1, e1, config)
+                partial_M, partial_lsb, E_max = _a5_combine_two_groups(
+                    M0, lsb0, e0, M1, lsb1, e1, config, has_nz0=nz0, has_nz1=nz1
+                )
                 c_tile_bits = _a5_add_aligned_c(partial_M, partial_lsb, E_max, c_tile_bits, config)
             c_tile_bits = np.where((c_tile_bits & np.uint32(0x7FFFFFFF)) == 0, np.uint32(0), c_tile_bits)
             c_tile = c_tile_bits.view(np.float32)
@@ -764,7 +904,7 @@ def _simulate_deepseek_v3_a5_matmul_py(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_bl
 
 
 def simulate_deepseek_v3_a5_matmul(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block_n,
-                                   config=ArchConfig(scheme="deepseek_v3_a5"), *,
+                                   config=None, *,
                                    fp8_format="e4m3", orig_shape=None):
     """Scheme 3 (deepseek_v3_a5): 128-tile 内 4x32 A5 三级微架构 FP32 累加，tile 间乘 scale 后用标准 FP32 累加。
 
@@ -772,6 +912,8 @@ def simulate_deepseek_v3_a5_matmul(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block_
     orig_shape=(M_orig, N_orig) 指定有效输出区，不计算多余的 padding 输出行/列。
     返回标准 IEEE-754 FP32 矩阵 [M_orig, N_orig]。
     """
+    if config is None:
+        config = default_deepseek_v3_a5_config()
     fmt = canonical_fp8_format(fp8_format)
     tile_k = config.tile_k
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
@@ -806,8 +948,10 @@ def simulate_deepseek_v3_a5_matmul(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block_
     )
 
 
-def _simulate_b200_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(scheme="b200_mxfp8", scale_format="e8m0", align_frac_bits=25), *,
+def _simulate_b200_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=None, *,
                              fp8_format="e4m3"):
+    if config is None:
+        config = default_b200_config()
     fmt = canonical_fp8_format(fp8_format)
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
     M, K = A_fp8.shape
@@ -857,9 +1001,11 @@ def _simulate_b200_matmul_py(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(scheme=
     return output_bits.view(np.float32)
 
 
-def simulate_b200_matmul(A_fp8, A_sc, B_fp8, B_sc, config=ArchConfig(scheme="b200_mxfp8", scale_format="e8m0", align_frac_bits=25), *,
+def simulate_b200_matmul(A_fp8, A_sc, B_fp8, B_sc, config=None, *,
                          fp8_format="e4m3"):
     """Scheme 4 (b200_mxfp8): MXFP8 + B200 33 路统一对阶 RTZ -> 精确累加 -> FP32 RNE/RZ。"""
+    if config is None:
+        config = default_b200_config()
     fmt = canonical_fp8_format(fp8_format)
     A_fp8, B_fp8 = np.asarray(A_fp8), np.asarray(B_fp8)
     if A_fp8.ndim != 2 or B_fp8.ndim != 2:

@@ -18,6 +18,7 @@ FP8_MAX_VALUES = {"e4m3": 448.0, "e5m2": 57344.0}
 FP8_UNIT_EXPONENTS = {"e4m3": -9, "e5m2": -16}
 SCALE_BLOCK_SIZE = 32
 DEEPSEEK_TILE_SIZE = 128
+ZERO_BLOCK_SCALE_MODES = ("legacy_0x7f", "nvidia_0x00")
 
 
 def canonical_fp8_format(fp8_format):
@@ -40,6 +41,17 @@ def canonical_scale_format(scale_format):
     if name not in ("fp32", "e8m0"):
         raise ValueError("scale_format must be fp32 / e8m0")
     return name
+
+
+def canonical_zero_block_scale_mode(mode):
+    if not isinstance(mode, str):
+        raise ValueError(f"zero_block_scale_mode must be one of {ZERO_BLOCK_SCALE_MODES}")
+    name = mode.strip().lower()
+    if name in ("legacy", "0x7f", "legacy_0x7f"):
+        return "legacy_0x7f"
+    if name in ("nvidia", "0x00", "nvidia_0x00"):
+        return "nvidia_0x00"
+    raise ValueError(f"zero_block_scale_mode must be one of {ZERO_BLOCK_SCALE_MODES}, got {mode!r}")
 
 
 def decode_e4m3_components(bits):
@@ -123,14 +135,16 @@ def decode_e8m0_exponents(scale_codes):
     return codes.astype(np.int16) - 127
 
 
-def _compute_e8m0_scale_exp(max_abs, fp8_max):
+def _compute_e8m0_scale_exp(max_abs, fp8_max, *, zero_block_scale_mode="legacy_0x7f"):
+    zmode = canonical_zero_block_scale_mode(zero_block_scale_mode)
     max_abs = np.asarray(max_abs, dtype=np.float64)
     required_scale = max_abs / float(fp8_max)
     fraction, exponent = np.frexp(required_scale)
     already_power_of_two = fraction == 0.5
     ceil_exp = exponent - already_power_of_two
     limited_exp = np.clip(ceil_exp, -127, 127)
-    return np.where(max_abs == 0, 0, limited_exp).astype(np.int16)
+    zero_exp = -127 if zmode == "nvidia_0x00" else 0
+    return np.where(max_abs == 0, zero_exp, limited_exp).astype(np.int16)
 
 
 def _compute_fp32_scale(max_abs, fp8_max):
@@ -201,9 +215,11 @@ def _validate_mxfp8_layout(matrix, axis, group_size):
         raise ValueError("MXFP8 scale 块固定为 32，沿 K 的长度必须是 32 的倍数")
 
 
-def quantize_bf16_to_mxfp8(matrix, axis, group_size=SCALE_BLOCK_SIZE, *, fp8_format="e4m3"):
+def quantize_bf16_to_mxfp8(matrix, axis, group_size=SCALE_BLOCK_SIZE, *,
+                           fp8_format="e4m3", zero_block_scale_mode="legacy_0x7f"):
     """MXFP8 量化：返回 (fp8_codes, scale_codes)。A[M,K] 用 axis=1，B[K,N] 用 axis=0。"""
     fmt = canonical_fp8_format(fp8_format)
+    zmode = canonical_zero_block_scale_mode(zero_block_scale_mode)
     m = np.asarray(matrix, dtype=np.float32)
     _validate_mxfp8_layout(m, axis, group_size)
     if not np.all(np.isfinite(m)):
@@ -213,7 +229,7 @@ def quantize_bf16_to_mxfp8(matrix, axis, group_size=SCALE_BLOCK_SIZE, *, fp8_for
     block_count = K // SCALE_BLOCK_SIZE
     groups = rows.reshape(row_count, block_count, SCALE_BLOCK_SIZE)
     block_max_abs = np.max(np.abs(groups), axis=-1).astype(np.float64)
-    scale_exp = _compute_e8m0_scale_exp(block_max_abs, FP8_MAX_VALUES[fmt])
+    scale_exp = _compute_e8m0_scale_exp(block_max_abs, FP8_MAX_VALUES[fmt], zero_block_scale_mode=zmode)
     scale_codes = (scale_exp + 127).astype(np.uint8)
     normalized = np.ldexp(groups.astype(np.float64), -scale_exp[:, :, None])
     grouped_fp8_codes = quantize_to_fp8_rne(normalized, fmt)
@@ -266,7 +282,8 @@ def tile_scales_to_fp32(scales, *, scale_format="fp32"):
     return arr_f32
 
 
-def quantize_bf16_to_fp8_tile(matrix, block_m, block_n, *, fp8_format="e4m3", scale_format="fp32"):
+def quantize_bf16_to_fp8_tile(matrix, block_m, block_n, *, fp8_format="e4m3",
+                              scale_format="fp32", zero_block_scale_mode="legacy_0x7f"):
     """按 (block_m, block_n) 网格做 FP8 量化，支持 fp32 / e8m0 两种 scale 格式。
 
     输入矩阵须先补 0 对齐到 (block_m, block_n) 的整数倍。
@@ -274,6 +291,7 @@ def quantize_bf16_to_fp8_tile(matrix, block_m, block_n, *, fp8_format="e4m3", sc
     """
     fmt = canonical_fp8_format(fp8_format)
     sfmt = canonical_scale_format(scale_format)
+    zmode = canonical_zero_block_scale_mode(zero_block_scale_mode)
     m = np.asarray(matrix, dtype=np.float32)
     if m.ndim != 2 or not m.size or not np.all(np.isfinite(m)):
         raise ValueError("Tile FP8 quantization requires a nonempty finite 2-D matrix")
@@ -288,7 +306,7 @@ def quantize_bf16_to_fp8_tile(matrix, block_m, block_n, *, fp8_format="e4m3", sc
         scales = _compute_fp32_scale(block_max_abs, FP8_MAX_VALUES[fmt])
         normalized = blocks.astype(np.float64) / scales[:, None, :, None].astype(np.float64)
     else:
-        scale_exp = _compute_e8m0_scale_exp(block_max_abs, FP8_MAX_VALUES[fmt])
+        scale_exp = _compute_e8m0_scale_exp(block_max_abs, FP8_MAX_VALUES[fmt], zero_block_scale_mode=zmode)
         scales = (scale_exp + 127).astype(np.uint8)
         normalized = np.ldexp(blocks.astype(np.float64), -scale_exp[:, None, :, None])
     fp8_codes = quantize_to_fp8_rne(normalized, fmt).reshape(m.shape)

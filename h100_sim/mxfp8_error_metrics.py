@@ -22,6 +22,11 @@ UNBIASEDNESS_METRICS = (
     "scale_bias",
     "signed_rel_bias",
     "sign_flip_pct",
+    "zeroed_pct",
+    "same_sign_amplified_pct",
+    "same_sign_shrunk_pct",
+    "same_sign_equal_pct",
+    "n_ref_zero_nonzero_out",
     "cosine_angle_deg",
 )
 BINNED_METRICS = ("err_mean", "rel_mean", "rel_max", "err_rmse")
@@ -34,7 +39,15 @@ BINNED_UNBIASEDNESS_METRICS = (
     "signed_rel_bias",
     "scale_bias",
     "sign_flip_pct",
+    "zeroed_pct",
+    "same_sign_amplified_pct",
+    "same_sign_shrunk_pct",
+    "same_sign_equal_pct",
+    "n_ref_zero_nonzero_out",
 )
+REFERENCE_DTYPES = ("fp64", "fp32")
+DEFAULT_REFERENCE_DTYPE = "fp64"
+WRITEBACK_FORMATS = ("none", "fp32", "bf16", "fp32_then_bf16")
 BIN_MODES = ("quantile", "rms_ratio")
 DEFAULT_BIN_MODE = "quantile"
 DEFAULT_QUANTILE_EDGES = (1.0, 5.0, 10.0, 25.0, 50.0, 90.0)
@@ -58,8 +71,64 @@ LABELS = {"err_mean": "MAE", "err_max": "Top 1% mean absolute error",
           "signed_bias_crit_steps": "Sign-aligned bias-dominant steps",
           "scale_bias": "Projection scale bias (α - 1)",
           "signed_rel_bias": "Sign-aligned relative bias",
-          "sign_flip_pct": "Sign flip rate (%)",
+          "sign_flip_pct": "Strict opposite-sign rate (%)",
+          "zeroed_pct": "Zeroed rate on nonzero ref (%)",
+          "same_sign_amplified_pct": "Same-sign amplified rate (%)",
+          "same_sign_shrunk_pct": "Same-sign shrunk rate (%)",
+          "same_sign_equal_pct": "Same-sign exact-equal rate (%)",
+          "n_ref_zero_nonzero_out": "Count(R=0 and Y≠0)",
           "cosine_angle_deg": "Cosine angular error (deg)"}
+
+
+def canonical_reference_dtype(reference_dtype):
+    if reference_dtype in (np.float64, float):
+        return "fp64"
+    if reference_dtype is np.float32:
+        return "fp32"
+    if not isinstance(reference_dtype, str):
+        raise ValueError(f"reference_dtype 必须为 {REFERENCE_DTYPES}，实际为 {reference_dtype!r}")
+    name = reference_dtype.strip().lower()
+    if name in ("fp64", "float64", "f8"):
+        return "fp64"
+    if name in ("fp32", "float32", "f4"):
+        return "fp32"
+    raise ValueError(f"reference_dtype 必须为 {REFERENCE_DTYPES}，实际为 {reference_dtype!r}")
+
+
+def compute_reference_matmul(X, Y, *, reference_dtype=DEFAULT_REFERENCE_DTYPE):
+    """在执行矩阵乘之前统一确定参考精度（fp64 默认高精度 / fp32 兼容旧复现模式）。"""
+    ref_dtype = canonical_reference_dtype(reference_dtype)
+    np_dtype = np.float64 if ref_dtype == "fp64" else np.float32
+    return (np.asarray(X, dtype=np_dtype) @ np.asarray(Y, dtype=np_dtype)).astype(np_dtype, copy=False)
+
+
+def canonical_writeback_format(writeback_format):
+    fmt = str(writeback_format).strip().lower()
+    if fmt not in WRITEBACK_FORMATS:
+        raise ValueError(f"writeback_format 必须为 {WRITEBACK_FORMATS}，实际为 {writeback_format!r}")
+    return fmt
+
+
+def apply_writeback(values, writeback_format="none"):
+    """按指定路径写回，再用 FP64 载入统计。bf16 直接从原值做一次 RNE。"""
+    fmt = canonical_writeback_format(writeback_format)
+    arr = np.asarray(values, dtype=np.float64)
+    if fmt == "none":
+        return arr
+    with np.errstate(over="ignore", under="ignore"):
+        if fmt in ("fp32", "fp32_then_bf16"):
+            arr = arr.astype(np.float32).astype(np.float64)
+        if fmt in ("bf16", "fp32_then_bf16"):
+            # frexp(x) = m * 2**e，0.5 <= |m| < 1。按 BF16 的 8 位有效数字
+            # 缩放到整数网格后只舍入一次。非规格化区间固定使用 2**-133。
+            lsb = np.maximum(np.frexp(arr)[1] - 8, -133)
+            rounded = np.rint(np.ldexp(arr, -lsb))
+            arr = np.ldexp(rounded, lsb)
+            if np.any(np.abs(arr) >= 2.0 ** 128):
+                raise ValueError(f"{fmt} 写回超出 BF16 有限范围")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{fmt} 写回出现 NaN/Inf")
+    return np.asarray(arr, dtype=np.float64)
 
 
 def _format_pct_edge(value):
@@ -269,7 +338,8 @@ def compute_unbiasedness_stats(output, reference, *, rel_denominator=None, inclu
     bias_mse_share_pct = 0.0 if mse == 0.0 else float(100.0 * (bias_mean * bias_mean) / mse)
     bias_crit_steps = float(var / (bias_mean * bias_mean)) if bias_mean != 0.0 else None
 
-    # 符号对齐偏置（在 R != 0 元素上计算，防止全 0 行稀释向零收缩信号）
+    # 符号对齐偏置与五类符号/幅值状态（在 R != 0 元素上计算，避免置零混入异号或全 0 行稀释信号）
+    n_ref_zero_nonzero_out = int(np.count_nonzero((ref_flat == 0.0) & (out_flat != 0.0)))
     nz_mask = ref_flat != 0.0
     n_nz = int(np.count_nonzero(nz_mask))
     if n_nz > 0:
@@ -305,7 +375,22 @@ def compute_unbiasedness_stats(output, reference, *, rel_denominator=None, inclu
             rel_floor = max(1e-6 * ref_rms, 1e-30)
             denom_nz = np.maximum(np.abs(ref_nz), rel_floor)
         signed_rel_bias = float(np.mean(signed_err / denom_nz))
-        sign_flip_pct = float(100.0 * np.count_nonzero(np.sign(out_nz) != np.sign(ref_nz)) / n_nz)
+
+        # 严格异号、置零、同号放大、同号缩小、同号相等（五类在 R != 0 上互斥且完备，合计 100%）
+        ref_pos = ref_nz > 0.0
+        out_zero = out_nz == 0.0
+        out_pos = out_nz > 0.0
+        out_neg = out_nz < 0.0
+        strict_flip = (ref_pos & out_neg) | ((~ref_pos) & out_pos)
+        same_sign = (ref_pos & out_pos) | ((~ref_pos) & out_neg)
+        abs_out_nz = np.abs(out_nz)
+        abs_ref_nz = np.abs(ref_nz)
+        inv_n_nz = 100.0 / n_nz
+        sign_flip_pct = float(np.count_nonzero(strict_flip) * inv_n_nz)
+        zeroed_pct = float(np.count_nonzero(out_zero) * inv_n_nz)
+        same_sign_amplified_pct = float(np.count_nonzero(same_sign & (abs_out_nz > abs_ref_nz)) * inv_n_nz)
+        same_sign_shrunk_pct = float(np.count_nonzero(same_sign & (abs_out_nz < abs_ref_nz)) * inv_n_nz)
+        same_sign_equal_pct = float(np.count_nonzero(same_sign & (abs_out_nz == abs_ref_nz)) * inv_n_nz)
     else:
         signed_bias_mean = None
         signed_bias_rmse_ratio = None
@@ -313,6 +398,10 @@ def compute_unbiasedness_stats(output, reference, *, rel_denominator=None, inclu
         signed_bias_crit_steps = None
         signed_rel_bias = None
         sign_flip_pct = None
+        zeroed_pct = None
+        same_sign_amplified_pct = None
+        same_sign_shrunk_pct = None
+        same_sign_equal_pct = None
 
     # 投影比例偏差 β_scale = <Δ, R> / ||R||_2^2 = α - 1，以及高精度夹角（抗 1-cos 抵消）
     if r_s is not None:
@@ -342,6 +431,11 @@ def compute_unbiasedness_stats(output, reference, *, rel_denominator=None, inclu
             "signed_rel_bias": signed_rel_bias,
             "scale_bias": scale_bias,
             "sign_flip_pct": sign_flip_pct,
+            "zeroed_pct": zeroed_pct,
+            "same_sign_amplified_pct": same_sign_amplified_pct,
+            "same_sign_shrunk_pct": same_sign_shrunk_pct,
+            "same_sign_equal_pct": same_sign_equal_pct,
+            "n_ref_zero_nonzero_out": n_ref_zero_nonzero_out,
         }
 
     return {
@@ -359,12 +453,19 @@ def compute_unbiasedness_stats(output, reference, *, rel_denominator=None, inclu
         "scale_bias": scale_bias,
         "signed_rel_bias": signed_rel_bias,
         "sign_flip_pct": sign_flip_pct,
+        "zeroed_pct": zeroed_pct,
+        "same_sign_amplified_pct": same_sign_amplified_pct,
+        "same_sign_shrunk_pct": same_sign_shrunk_pct,
+        "same_sign_equal_pct": same_sign_equal_pct,
+        "n_ref_zero_nonzero_out": n_ref_zero_nonzero_out,
         "cosine_angle_deg": cosine_angle_deg,
     }
 
 
 class MetricContext:
     def __init__(self, reference, *, ulp_format="bf16", case="case",
+                 reference_kind=None,
+                 writeback_format="none",
                  bin_mode=DEFAULT_BIN_MODE,
                  bin_quantile_edges=DEFAULT_QUANTILE_EDGES,
                  bin_rms_ratio_edges=DEFAULT_RMS_RATIO_EDGES,
@@ -372,12 +473,16 @@ class MetricContext:
                  bin_reference_kind=None,
                  prebuilt_mag_bins=None):
         self.case = case
-        self.reference = np.asarray(reference, dtype=np.float64)
-        if not self.reference.size or not np.isfinite(self.reference).all():
+        wb = canonical_writeback_format(writeback_format)
+        self.writeback_format = wb
+        ref_arr = np.asarray(reference, dtype=np.float64)
+        if not ref_arr.size or not np.isfinite(ref_arr).all():
             raise ValueError(f"{case}: R 包含 NaN/Inf 或为空")
+        self.reference = apply_writeback(ref_arr, wb) if wb != "none" else ref_arr
         if ulp_format.lower() not in ("bf16", "fp32"):
             raise ValueError("ULP_FORMAT 必须为 bf16 或 fp32")
         self.ulp_format = ulp_format.lower()
+        self.reference_kind = reference_kind or f"dequantized_{DEFAULT_REFERENCE_DTYPE}_matmul"
         self.bin_mode, self.bin_quantile_edges, self.bin_rms_ratio_edges = validate_bin_config(
             bin_mode, bin_quantile_edges, bin_rms_ratio_edges
         )
@@ -414,7 +519,7 @@ class MetricContext:
                 )
             self.mag_bin_specs = [dict(s) for s in specs]
             self.mag_bin_indices = list(indices)
-            self.bin_reference_kind = bin_reference_kind or "unquantized_input_fp32_matmul"
+            self.bin_reference_kind = bin_reference_kind or f"unquantized_input_{DEFAULT_REFERENCE_DTYPE}_matmul"
         elif bin_reference is not None:
             bin_ref = np.asarray(bin_reference, dtype=np.float64)
             if bin_ref.shape != self.reference.shape:
@@ -430,7 +535,7 @@ class MetricContext:
                 quantile_edges=self.bin_quantile_edges,
                 rms_ratio_edges=self.bin_rms_ratio_edges,
             )
-            self.bin_reference_kind = bin_reference_kind or "unquantized_input_fp32_matmul"
+            self.bin_reference_kind = bin_reference_kind or f"unquantized_input_{DEFAULT_REFERENCE_DTYPE}_matmul"
         else:
             self.mag_bin_specs, self.mag_bin_indices = build_magnitude_bins(
                 self.reference, self.ref_rms,
@@ -441,7 +546,8 @@ class MetricContext:
             self.bin_reference_kind = bin_reference_kind or "self_reference"
 
     def metadata(self):
-        return {"reference_kind": "dequantized_fp32_matmul", "statistics_dtype": "float64",
+        return {"reference_kind": self.reference_kind, "statistics_dtype": "float64",
+                "writeback_format": self.writeback_format,
                 "ulp_format": self.ulp_format, "ulp_grid_rule": "FP64 magnitude exponent; BF16 P7/FP32 P23; normal min E=-126",
                 "relative_floor": self.rel_floor, "n_ref_floor_covered": self.n_ref_floor_covered,
                 "n_ref_zero": int(np.count_nonzero(self.reference == 0)),
@@ -467,13 +573,21 @@ class MetricContext:
             "nrmse_range": float(err_rmse / self.ref_range) if self.ref_range > 0.0 else None,
         }
 
+    def _prepare_output(self, output):
+        arr = np.asarray(output, dtype=np.float64)
+        if arr.shape != self.reference.shape:
+            raise ValueError(f"{self.case}: output {arr.shape} 与 R {self.reference.shape} 形状不同")
+        if not np.isfinite(arr).all():
+            raise ValueError(f"{self.case}: output 在 {np.argwhere(~np.isfinite(arr))[0].tolist()} 为 NaN/Inf")
+        if self.writeback_format != "none":
+            arr = apply_writeback(arr, self.writeback_format)
+            if not np.isfinite(arr).all():
+                raise ValueError(f"{self.case}: output 经 {self.writeback_format} 写回后出现 NaN/Inf")
+        return arr
+
     def evaluate_binned(self, output):
         """按预设绝对值分段（多方案统一为原始高精度真值 |R0|）计算各段 MAE/MERE/MARE/RMSE、全局贡献占比及无偏性指标。"""
-        output = np.asarray(output, dtype=np.float64)
-        if output.shape != self.reference.shape:
-            raise ValueError(f"{self.case}: output {output.shape} 与 R {self.reference.shape} 形状不同")
-        if not np.isfinite(output).all():
-            raise ValueError(f"{self.case}: output 在 {np.argwhere(~np.isfinite(output))[0].tolist()} 为 NaN/Inf")
+        output = self._prepare_output(output)
         out_flat = output.ravel()
         ref_flat = self.reference.ravel()
         denom_flat = self.rel_denominator.ravel()
@@ -523,11 +637,7 @@ class MetricContext:
 
     def evaluate_report_metrics(self, output):
         """计算 8 项报表核心指标 + 15 项无偏性与方向指标（与 evaluate() 同口径且逐 bit 一致）。"""
-        output = np.asarray(output, dtype=np.float64)
-        if output.shape != self.reference.shape:
-            raise ValueError(f"{self.case}: output {output.shape} 与 R {self.reference.shape} 形状不同")
-        if not np.isfinite(output).all():
-            raise ValueError(f"{self.case}: output 在 {np.argwhere(~np.isfinite(output))[0].tolist()} 为 NaN/Inf")
+        output = self._prepare_output(output)
         error = output - self.reference
         absolute = np.abs(error)
         relative = absolute / self.rel_denominator
@@ -549,11 +659,7 @@ class MetricContext:
         return result
 
     def evaluate(self, output):
-        output = np.asarray(output, dtype=np.float64)
-        if output.shape != self.reference.shape:
-            raise ValueError(f"{self.case}: output {output.shape} 与 R {self.reference.shape} 形状不同")
-        if not np.isfinite(output).all():
-            raise ValueError(f"{self.case}: output 在 {np.argwhere(~np.isfinite(output))[0].tolist()} 为 NaN/Inf")
+        output = self._prepare_output(output)
         error = output - self.reference
         absolute = np.abs(error)
         ulp, relative = absolute / self.ulp_grid, absolute / self.rel_denominator

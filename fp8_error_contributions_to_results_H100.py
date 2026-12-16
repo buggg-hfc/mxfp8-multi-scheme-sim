@@ -166,6 +166,7 @@ RATIO_REF_VARIANTS = {
     "deepseek_v3_a5": ("deepseek_v3_fp8_fp32", "deepseek_v3_fp8"),
 }
 QUANT_BASELINE_LABEL = "仅量化(FP32累加)"
+QUANT_BASELINE_LABEL_FP64 = "仅量化(FP64累加)"
 EXACT_ALIGN_CANDIDATE_LABEL = "无对阶截位(待测)"
 # ----------------------------------------------------------------
 
@@ -197,6 +198,8 @@ MERGE_MATCH_FIELDS = (
     "dataset", "dataset_name",
     "scheme",
     "m", "n", "k", "m_padded", "n_padded", "k_padded", "seed",
+    "reference_dtype", "input_dtype", "dequant_dtype", "writeback_dtype", "writeback_format",
+    "x_sha256", "y_sha256", "bin_mode", "bin_edges",
     "alignment_mode",
     "zero_participates_in_alignment",
     "include_zero_in_c_alignment",
@@ -205,11 +208,13 @@ MERGE_MATCH_FIELDS = (
     "bypass_c_when_partial_zero",
     "group_alignment",
     "c_rounding",
+    "c_base_exp_offset",
     "fp22_rounding",
     "fp32_rounding",
     "fp8_format",
     "scaling_mode",
     "scale_format",
+    "zero_block_scale_mode",
     "left_scale_granularity",
     "right_scale_granularity",
     "tile_k",
@@ -219,6 +224,11 @@ MERGE_MATCH_FIELDS = (
     "baseline_kind",
     "baseline_rounding",
     "baseline_fp22_rounding",
+)
+# 只比较各方案应当共享的输入和统计口径。硬件输出精度与补齐形状可以不同。
+CROSS_SCHEME_FIELDS = (
+    "reference_dtype", "writeback_format", "m", "n", "k", "input_dtype",
+    "x_sha256", "y_sha256", "bin_mode", "bin_edges",
 )
 CONTEXT_FIELDS = (*MERGE_MATCH_FIELDS, "reference_kind", "relative_floor", "kl_bucket_count", "method")
 MISSING = {"", "/", "none", "null", "n/a", "na", "nan"}
@@ -286,6 +296,7 @@ class CaseMeta:
     acc_share_label: str
     quant_share_label: str
     exact_baseline_label: str
+    quant_baseline_label: str = QUANT_BASELINE_LABEL
 
     def display_columns(self, chinese: bool) -> tuple[str, str, str]:
         if chinese:
@@ -517,6 +528,11 @@ def infer_case_meta(row: dict[str, str], case: str) -> CaseMeta:
     is_mxfp8 = "mxfp8" in scheme or "mxfp8" in scaling_mode or "MXFP8" in format_label_en.upper()
     quant_share_label = "MXFP8量化占比" if is_mxfp8 else "FP8量化占比"
 
+    ref_dtype = clean(row.get("reference_dtype")).casefold()
+    ref_kind = clean(row.get("reference_kind")).casefold()
+    is_fp64_ref = ref_dtype == "fp64" or ("fp64" in ref_kind)
+    quant_baseline_label = QUANT_BASELINE_LABEL_FP64 if is_fp64_ref else QUANT_BASELINE_LABEL
+
     return CaseMeta(
         scheme=scheme,
         variant_key=variant_key,
@@ -530,6 +546,7 @@ def infer_case_meta(row: dict[str, str], case: str) -> CaseMeta:
         acc_share_label=acc_share_label,
         quant_share_label=quant_share_label,
         exact_baseline_label=exact_baseline_label,
+        quant_baseline_label=quant_baseline_label,
     )
 
 
@@ -606,6 +623,20 @@ def read_table(path: Path) -> tuple[str, list[dict[str, str]]]:
     return mode, records
 
 
+def _normalize_eval_fields(row, line_no):
+    """兼容旧表中只用 reference_kind 记录精度、没有附加写回的情况。"""
+    kind = clean(row.get("reference_kind")).casefold()
+    dtype = clean(row.get("reference_dtype")).casefold()
+    inferred = next((d for d in ("fp32", "fp64") if d in kind), "")
+    if dtype and inferred and dtype != inferred:
+        raise ValueError(f"第 {line_no} 行的 reference_dtype={dtype} 与 reference_kind={kind} 冲突")
+    return {
+        **row,
+        "reference_dtype": dtype or inferred,
+        "writeback_format": clean(row.get("writeback_format")).casefold() or "none",
+    }
+
+
 def parse_dataset(mode: str, records: list[dict[str, str]]) -> ParsedDataset:
     share_fields = QUANT_SHARE_FIELDS if mode == "quant" else STANDARD_SHARE_FIELDS
     groups: dict[str, dict[WidthKey, dict[str, tuple[Decimal, tuple[Decimal | None, ...]]]]] = {}
@@ -630,6 +661,7 @@ def parse_dataset(mode: str, records: list[dict[str, str]]) -> ParsedDataset:
         if case not in case_seen:
             case_seen.append(case)
 
+        row = _normalize_eval_fields(row, line_no)
         ref_kind = clean(row.get("reference_kind")).casefold()
         if ref_kind:
             reference_kinds.add(ref_kind)
@@ -1210,7 +1242,7 @@ def format_single_rows(dataset: ParsedDataset, cfg: Config) -> tuple[list[list[s
         if cfg.add_baseline_row:
             if dataset.mode == "quant" and cfg.add_quant_only_baseline_row:
                 output.append([
-                    *lead_prefix, QUANT_BASELINE_LABEL,
+                    *lead_prefix, meta.quant_baseline_label,
                     *format_baseline_block(
                         _baseline_metric_map(dataset.quant_baselines, case),
                         share_count,
@@ -1261,6 +1293,40 @@ def _validate_merge_pair(std_ds: ParsedDataset, quant_ds: ParsedDataset) -> None
             )
 
 
+def _validate_cross_scheme_inputs(pairs, *, binned=False):
+    """对同一 case 的最新结果逐项核对，返回缺少可验证输入的旧版 case。"""
+    seen = {}
+    unverified = set()
+    for scheme, std, quant in pairs:
+        for case in std.case_order:
+            fields = dict(zip(MERGE_MATCH_FIELDS, std.merge_contexts[case]))
+            if case not in seen:
+                seen[case] = (scheme, fields, std, quant)
+                continue
+            other, expected, prev_std, prev_quant = seen[case]
+            where = f"{case} 跨方案比较 {other} 与 {scheme}"
+            for key in CROSS_SCHEME_FIELDS:
+                if fields[key] != expected[key]:
+                    raise ValueError(
+                        f"{where} 的 {key} 不一致（{expected[key]!r} vs {fields[key]!r}），"
+                        "请将相同输入和统计配置的结果放在同一目录"
+                    )
+            if not all(fields[k] for k in ("reference_dtype", "m", "n", "k", "x_sha256", "y_sha256")):
+                unverified.add(case)
+            if binned:
+                for old, new in ((prev_std, std), (prev_quant, quant)):
+                    before, after = old.bins_by_case[case], new.bins_by_case[case]
+                    if before.keys() != after.keys():
+                        raise ValueError(f"{where} 的分段编号不一致")
+                    for index, a in before.items():
+                        b = after[index]
+                        if a.bin_reference_kind != b.bin_reference_kind or not _bin_info_matches(a, b):
+                            raise ValueError(f"{where} 的 bin={index} 分段参考、区间或元素数不一致")
+    if unverified:
+        print(f"警告：{sorted(unverified)} 缺少输入哈希、维度或参考精度，已跳过跨方案比值", file=sys.stderr)
+    return unverified
+
+
 def _extract_ratio_default_refs(
     ordered_pairs: list[tuple[str, ParsedDataset, ParsedDataset]],
     cfg: Config,
@@ -1271,10 +1337,13 @@ def _extract_ratio_default_refs(
     """提取跨方案表中各方案默认位宽的纯计算与端到端 MARE/MERE/RMSE 值，用作 A5/GPU 对标比值分母。"""
     pure_by_variant: dict[str, dict[str, dict[str, Decimal | None]]] = {}
     e2e_by_variant: dict[str, dict[str, dict[str, Decimal | None]]] = {}
+    unverified = _validate_cross_scheme_inputs(ordered_pairs)
     for variant_key, std_ds, quant_ds in ordered_pairs:
         pure_refs: dict[str, dict[str, Decimal | None]] = {}
         e2e_refs: dict[str, dict[str, Decimal | None]] = {}
         for case in std_ds.case_order:
+            if case in unverified:
+                continue
             widths_map = std_ds.groups[case]
             ref_width = std_ds.default_widths.get(case)
             if ref_width not in widths_map:
@@ -1374,7 +1443,7 @@ def _append_merged_case_rows(
     if cfg.add_baseline_row:
         if cfg.add_quant_only_baseline_row:
             output.append([
-                *lead_prefix, QUANT_BASELINE_LABEL,
+                *lead_prefix, quant_ds.case_meta[case].quant_baseline_label,
                 *std_blank_block,
                 *format_baseline_block(
                     _baseline_metric_map(quant_ds.quant_baselines, case),
@@ -1706,6 +1775,7 @@ def parse_binned_dataset(mode: str, records: list[dict[str, str]]) -> ParsedBinn
         if case not in case_seen:
             case_seen.append(case)
 
+        row = _normalize_eval_fields(row, line_no)
         ref_kind = clean(row.get("reference_kind")).casefold()
         if ref_kind:
             reference_kinds.add(ref_kind)
@@ -1967,13 +2037,18 @@ def _validate_binned_merge_pair(std_ds: ParsedBinnedDataset, quant_ds: ParsedBin
                     f"{q_info.bin_mode}:{q_info.bin_label}）"
                 )
             if (
-                s_info.bin_reference_kind == "unquantized_input_fp32_matmul"
-                and q_info.bin_reference_kind == "unquantized_input_fp32_matmul"
-                and not _bin_info_matches(s_info, q_info)
+                s_info.bin_reference_kind.startswith("unquantized_input_")
+                and q_info.bin_reference_kind.startswith("unquantized_input_")
             ):
-                raise ValueError(
-                    f"无法合并分段表 {case}/bin={b}：纯计算与端到端均标明按 |R0| 分段，但区间或元素数不一致"
-                )
+                if s_info.bin_reference_kind != q_info.bin_reference_kind:
+                    raise ValueError(
+                        f"无法合并分段表 {case}/bin={b}：纯计算与端到端的 bin_reference_kind 不一致"
+                        f"（{s_info.bin_reference_kind} vs {q_info.bin_reference_kind}）"
+                    )
+                if not _bin_info_matches(s_info, q_info):
+                    raise ValueError(
+                        f"无法合并分段表 {case}/bin={b}：纯计算与端到端均标明按 |R0| 分段，但区间或元素数不一致"
+                    )
             if set(std_ds.groups[case][b]) != set(quant_ds.groups[case][b]):
                 raise ValueError(f"无法合并分段表 {case}/bin={b}：两份表的位宽集合不一致")
 
@@ -2146,10 +2221,13 @@ def _extract_binned_ratio_default_refs(
 ]:
     pure_by_variant: dict[str, dict[tuple[str, int], dict[str, Decimal | None]]] = {}
     e2e_by_variant: dict[str, dict[tuple[str, int], dict[str, Decimal | None]]] = {}
+    unverified = _validate_cross_scheme_inputs(ordered_pairs, binned=True)
     for variant_key, std_ds, quant_ds in ordered_pairs:
         pure_refs: dict[tuple[str, int], dict[str, Decimal | None]] = {}
         e2e_refs: dict[tuple[str, int], dict[str, Decimal | None]] = {}
         for case in std_ds.case_order:
+            if case in unverified:
+                continue
             for b in std_ds.bin_order_by_case[case]:
                 s_widths = std_ds.groups[case][b]
                 ref_width = std_ds.default_widths.get(case)
@@ -2264,7 +2342,7 @@ def _append_binned_case_bin_rows(
     if cfg.add_baseline_row:
         if cfg.add_quant_only_baseline_row:
             output.append([
-                *lead_prefix, QUANT_BASELINE_LABEL,
+                *lead_prefix, quant_ds.case_meta[case].quant_baseline_label,
                 *info_cells,
                 *pure_blank_block,
                 *_format_binned_baseline_block(

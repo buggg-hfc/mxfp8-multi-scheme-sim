@@ -18,8 +18,8 @@ import os
 from pathlib import Path
 
 from mxfp8_reports import write_csv
-from mxfp8_unified_arch_sim import ArchConfig, SCHEMES
-from mxfp8_unified_experiments import ExperimentConfig, run_experiment
+from mxfp8_unified_arch_sim import ArchConfig, SCHEMES, default_arch_config
+from mxfp8_unified_experiments import AUDIT_FIELDS, B200_DIAG_FIELDS, ExperimentConfig, run_experiment
 
 # ============================================================
 # 1. 方案选择与各方案待测位宽（自定义位宽只需改这里）
@@ -67,7 +67,7 @@ CHECK_DEBUG_WITH_BATCH = True
 # 3. 各方案微架构与量化参数（已按原版 H100 / DeepSeek-V3 / A5 / B200 口径对齐）
 # ============================================================
 # H100 / DeepSeek-V3 / DeepSeek-V3 A5 共享的 FP8 格式与 FP22 累加器参数
-FP22_ROUNDING = "rne"             # 待测方案加 C 后转 FP22："rne" 最近偶数或 "rz" 向零；基线固定 FP22 RNE
+FP22_ROUNDING = "rne"             # 待测方案加 C 后转 FP22："rne" 最近偶数或 "rz" 向零；精确对阶基线与待测方案保持同舍入
 CASE_FP8_FORMATS = {
     "A*W": "e4m3",
     "W*dA": "e4m3",  # H100 / DeepSeek-V3 / DeepSeek-V3 A5 可改为 "e5m2"
@@ -87,17 +87,20 @@ MXFP8_CASE_FP8_FORMATS = {
     "W*dA": "e4m3",
     "dA*A": "e4m3",
 }
+# 全零块 E8M0 编码策略："legacy_0x7f"（保持旧默认 0x7F=2^0）或 "nvidia_0x00"（按原始 amax=0 编为 0x00=2^-127）
+MXFP8_ZERO_BLOCK_SCALE_MODE = "legacy_0x7f"
 
 # A5 三级微架构开关（a5_mxfp8 与 deepseek_v3_a5 共用，与 A5 原脚本默认值一致）
 A5_GROUP_ALIGNMENT = "preserve"
 A5_C_ROUNDING = "align_rtz_then_rne"
+A5_C_BASE_EXP_OFFSET = None            # None 沿用旧口径（align_then_rne 用 -5，其余 0）；显式整数可独立控制 c_E 偏移
 A5_ZERO_PARTICIPATES_IN_INTRA_ALIGNMENT = True
 A5_ZERO_PARTICIPATES_IN_GROUP_ALIGNMENT = True
 A5_BYPASS_C_WHEN_PARTIAL_ZERO = True
 A5_INCLUDE_ZERO_IN_C_ALIGNMENT = False
 
 # B200 MXFP8 微架构开关（与 B200 原脚本默认值一致）
-B200_FP32_ROUNDING = "rne"             # "rne" 或 "rz"；基线固定 FP32 RNE
+B200_FP32_ROUNDING = "rne"             # "rne" 或 "rz"；精确对阶基线与待测方案保持同舍入
 B200_ZERO_PARTICIPATES_IN_ALIGNMENT = True
 B200_INCLUDE_ZERO_IN_C_ALIGNMENT = False
 
@@ -106,7 +109,10 @@ B200_INCLUDE_ZERO_IN_C_ALIGNMENT = False
 # ============================================================
 FULL_BIT_SWEEP = True             # True：遍历 SCHEME_WIDTH_CONFIG[scheme] 中全部位宽；False：仅跑首项默认位宽
 MAE_MARGIN = 0.01
-ULP_FORMAT = "bf16"               # bf16 / fp32
+ULP_FORMAT = "bf16"               # bf16 / fp32（仅规定 ULP 间隔，不隐式改变输出写回）
+WRITEBACK_FORMAT = "none"         # none / fp32 / bf16（直接 RNE）/ fp32_then_bf16
+B200_ZERO_DIAGNOSTICS = False     # 额外逐块回放，仅在诊断异常样本时开启
+REFERENCE_DTYPE = "fp64"          # "fp64"（默认高精度参考）或 "fp32"（旧复现口径）
 RATIO_EPS = 1e-30                 # A5/GPU 对标误差比值（MARE比/MERE比/RMSE比）防除 0 下界
 # 统一按原始未量化高精度真值 |R0| 分段统计（纯计算与端到端共享同一批分段元素，保证五套方案公平对标）：
 #   - "quantile"  （方式 C，默认）：按 |R0| 分位数分段，突出小值尾部
@@ -155,20 +161,21 @@ def _normalize_deepseek_scale_formats(spec):
     return tuple(dict.fromkeys(canonical_scale_format(item) for item in raw))
 
 
-def _build_arch_and_widths(scheme, *, scale_format=None):
+def _build_arch_and_widths(scheme, *, scale_format=None, zero_block_scale_mode=None):
     if scheme not in SCHEMES:
         raise ValueError(f"未知方案 {scheme!r}，可选：{SCHEMES}")
     if scheme not in SCHEME_WIDTH_CONFIG:
         raise ValueError(f"SCHEME_WIDTH_CONFIG 缺少方案 {scheme!r} 的位宽配置")
+    zmode = MXFP8_ZERO_BLOCK_SCALE_MODE if zero_block_scale_mode is None else zero_block_scale_mode
 
     if scheme == "h100_tensor_fp8":
         widths = _normalize_scalar_widths(SCHEME_WIDTH_CONFIG[scheme], scheme)
-        arch = ArchConfig(
+        arch = default_arch_config(
+            scheme,
             align_frac_bits=widths[0],
             zero_participates_in_alignment=ZERO_PARTICIPATES_IN_ALIGNMENT,
             include_zero_in_c_alignment=INCLUDE_ZERO_IN_C_ALIGNMENT,
             fp22_rounding=FP22_ROUNDING,
-            scheme=scheme,
         )
         return arch, widths, (), dict(CASE_FP8_FORMATS)
 
@@ -180,14 +187,15 @@ def _build_arch_and_widths(scheme, *, scale_format=None):
         )
         width_spec = SCHEME_WIDTH_CONFIG.get(f"deepseek_v3_fp8_{sfmt}", SCHEME_WIDTH_CONFIG[scheme])
         widths = _normalize_scalar_widths(width_spec, scheme)
-        arch = ArchConfig(
+        arch = default_arch_config(
+            scheme,
             align_frac_bits=widths[0],
             zero_participates_in_alignment=ZERO_PARTICIPATES_IN_ALIGNMENT,
             include_zero_in_c_alignment=INCLUDE_ZERO_IN_C_ALIGNMENT,
             fp22_rounding=FP22_ROUNDING,
-            scheme=scheme,
             scale_format=sfmt,
             tile_k=DEEPSEEK_V3_TILE_K,
+            zero_block_scale_mode=zmode,
         )
         return arch, widths, (), dict(CASE_FP8_FORMATS)
 
@@ -200,15 +208,17 @@ def _build_arch_and_widths(scheme, *, scale_format=None):
         width_spec = SCHEME_WIDTH_CONFIG.get(f"deepseek_v3_a5_{sfmt}", SCHEME_WIDTH_CONFIG[scheme])
         candidates = _normalize_a5_candidates(width_spec, scheme)
         intra, inter, c_align = candidates[0]
-        arch = ArchConfig(
-            scheme=scheme,
+        arch = default_arch_config(
+            scheme,
             scale_format=sfmt,
             tile_k=DEEPSEEK_V3_TILE_K,
+            zero_block_scale_mode=zmode,
             intra_frac_bits=intra,
             inter_frac_bits=inter,
             c_align_frac_bits=c_align,
             group_alignment=A5_GROUP_ALIGNMENT,
             c_rounding=A5_C_ROUNDING,
+            c_base_exp_offset=A5_C_BASE_EXP_OFFSET,
             zero_participates_in_intra_alignment=A5_ZERO_PARTICIPATES_IN_INTRA_ALIGNMENT,
             zero_participates_in_group_alignment=A5_ZERO_PARTICIPATES_IN_GROUP_ALIGNMENT,
             bypass_c_when_partial_zero=A5_BYPASS_C_WHEN_PARTIAL_ZERO,
@@ -219,14 +229,16 @@ def _build_arch_and_widths(scheme, *, scale_format=None):
     if scheme == "a5_mxfp8":
         candidates = _normalize_a5_candidates(SCHEME_WIDTH_CONFIG[scheme], scheme)
         intra, inter, c_align = candidates[0]
-        arch = ArchConfig(
-            scheme=scheme,
+        arch = default_arch_config(
+            scheme,
             scale_format="e8m0",
+            zero_block_scale_mode=zmode,
             intra_frac_bits=intra,
             inter_frac_bits=inter,
             c_align_frac_bits=c_align,
             group_alignment=A5_GROUP_ALIGNMENT,
             c_rounding=A5_C_ROUNDING,
+            c_base_exp_offset=A5_C_BASE_EXP_OFFSET,
             zero_participates_in_intra_alignment=A5_ZERO_PARTICIPATES_IN_INTRA_ALIGNMENT,
             zero_participates_in_group_alignment=A5_ZERO_PARTICIPATES_IN_GROUP_ALIGNMENT,
             bypass_c_when_partial_zero=A5_BYPASS_C_WHEN_PARTIAL_ZERO,
@@ -236,18 +248,21 @@ def _build_arch_and_widths(scheme, *, scale_format=None):
 
     # b200_mxfp8
     widths = _normalize_scalar_widths(SCHEME_WIDTH_CONFIG[scheme], scheme)
-    arch = ArchConfig(
+    arch = default_arch_config(
+        scheme,
         align_frac_bits=widths[0],
         zero_participates_in_alignment=B200_ZERO_PARTICIPATES_IN_ALIGNMENT,
         include_zero_in_c_alignment=B200_INCLUDE_ZERO_IN_C_ALIGNMENT,
-        scheme=scheme,
         scale_format="e8m0",
+        zero_block_scale_mode=zmode,
         fp32_rounding=B200_FP32_ROUNDING,
     )
     return arch, widths, (), dict(MXFP8_CASE_FP8_FORMATS)
 
 
-def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=False):
+def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=False,
+                 reference_dtype=None, zero_block_scale_mode=None,
+                 writeback_format=None, b200_zero_diagnostics=None):
     if scheme is None:
         if not ENABLED_SCHEMES:
             raise ValueError("ENABLED_SCHEMES 不能为空")
@@ -262,7 +277,7 @@ def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=Fa
         seed, data_overrides = SEED, DATA_OVERRIDES
     effective_threads = max(1, int(os.cpu_count() or 8)) if CPU_THREADS is None else CPU_THREADS
     arch, sweep_bits, a5_candidates, case_fp8_formats = _build_arch_and_widths(
-        scheme, scale_format=scale_format
+        scheme, scale_format=scale_format, zero_block_scale_mode=zero_block_scale_mode
     )
     return ExperimentConfig(
         mode=RUN_MODE, M=M, K=K, seed=seed, cpu_threads=effective_threads, cases=tuple(cases),
@@ -270,6 +285,9 @@ def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=Fa
         case_fp8_formats=case_fp8_formats,
         full_bit_sweep=FULL_BIT_SWEEP, sweep_bits=sweep_bits, a5_candidates=a5_candidates,
         mae_margin=MAE_MARGIN, ulp_format=ULP_FORMAT,
+        reference_dtype=REFERENCE_DTYPE if reference_dtype is None else reference_dtype,
+        writeback_format=WRITEBACK_FORMAT if writeback_format is None else writeback_format,
+        b200_zero_diagnostics=B200_ZERO_DIAGNOSTICS if b200_zero_diagnostics is None else b200_zero_diagnostics,
         bin_mode=BIN_MODE, bin_quantile_edges=BIN_QUANTILE_EDGES, bin_rms_ratio_edges=BIN_RMS_RATIO_EDGES,
         make_plot=MAKE_PLOT,
         show_mean_max_overlay=SHOW_MEAN_MAX_OVERLAY, plot_y_limits=PLOT_Y_LIMITS,
@@ -283,7 +301,9 @@ def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=Fa
     )
 
 
-def build_scheme_configs(schemes=None, *, input_k=None, file_inputs=False):
+def build_scheme_configs(schemes=None, *, input_k=None, file_inputs=False,
+                         reference_dtype=None, zero_block_scale_mode=None,
+                         writeback_format=None, b200_zero_diagnostics=None):
     selected = tuple(ENABLED_SCHEMES if schemes is None else schemes)
     if not selected:
         raise ValueError("至少需要启用一个仿真方案")
@@ -293,10 +313,16 @@ def build_scheme_configs(schemes=None, *, input_k=None, file_inputs=False):
             for sfmt in _normalize_deepseek_scale_formats(DEEPSEEK_V3_SCALE_FORMAT):
                 run_key = f"{scheme}_{sfmt}"
                 configs[run_key] = build_config(
-                    scheme, scale_format=sfmt, input_k=input_k, file_inputs=file_inputs
+                    scheme, scale_format=sfmt, input_k=input_k, file_inputs=file_inputs,
+                    reference_dtype=reference_dtype, zero_block_scale_mode=zero_block_scale_mode,
+                    writeback_format=writeback_format, b200_zero_diagnostics=b200_zero_diagnostics,
                 )
         else:
-            configs[scheme] = build_config(scheme, input_k=input_k, file_inputs=file_inputs)
+            configs[scheme] = build_config(
+                scheme, input_k=input_k, file_inputs=file_inputs,
+                reference_dtype=reference_dtype, zero_block_scale_mode=zero_block_scale_mode,
+                writeback_format=writeback_format, b200_zero_diagnostics=b200_zero_diagnostics,
+            )
     return configs
 
 
@@ -351,6 +377,18 @@ def write_scheme_comparison(scheme_results, output_file, *, ratio_eps=None):
     eps = RATIO_EPS if ratio_eps is None else float(ratio_eps)
     if eps <= 0:
         raise ValueError(f"ratio_eps 必须为正数，实际为 {eps!r}")
+    # 先核对纯计算、端到端以及各候选的原始输入，不能用方案各自的补齐形状比较。
+    fields = ("reference_dtype", "writeback_format", "M", "N", "K", "input_dtype",
+              "x_sha256", "y_sha256", "bin_mode", "bin_edges")
+    seen = {}
+    for run_key, res in scheme_results.items():
+        for table in ("contributions", "contributions_quant"):
+            for row in res.get(table, []):
+                case = row["case"]
+                other, expected = seen.setdefault(case, (run_key, row))
+                for key in fields:
+                    if row.get(key) is None or row[key] != expected.get(key):
+                        raise ValueError(f"{case} 跨方案比较 {other} 与 {run_key} 的 {key} 缺失或不一致")
     scheme_refs = _extract_scheme_references(scheme_results)
 
     rows = []
@@ -391,6 +429,7 @@ def write_scheme_comparison(scheme_results, output_file, *, ratio_eps=None):
                 "case": case,
                 "scheme": run_key,
                 "ratio_ref_scheme": ref_key,
+                **{key: meta.get(key) for key in AUDIT_FIELDS + B200_DIAG_FIELDS},
                 "scale_format": meta.get("scale_format"),
                 "format_label": meta.get("format_label"),
                 "scale_granularity_label": meta.get("scale_granularity_label"),
