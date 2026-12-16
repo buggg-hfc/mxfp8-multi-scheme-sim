@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -44,6 +45,8 @@ from mxfp8_error_metrics import (
     DEFAULT_RMS_RATIO_EDGES,
     UNBIASEDNESS_METRICS,
     MetricContext,
+    WRITEBACK_FORMATS,
+    apply_writeback,
     canonical_reference_dtype,
     compute_unbiasedness_stats,
 )
@@ -56,6 +59,10 @@ from mxfp8_unified_arch_test import (
     write_scheme_comparison,
 )
 from mxfp8_unified_experiments import (
+    B200_DIAG_COUNTS,
+    B200_DIAG_FIELDS,
+    architecture_metadata,
+    b200_diagnostics,
     _prepare_case_operands,
     _simulate_for_scheme,
     compute_reference_pair,
@@ -511,6 +518,28 @@ def write_simple_xlsx(path: Path, sheets: list[tuple[str, list[str], list[list]]
 # 4. 中文表头映射与跨步汇总导出
 # ============================================================
 
+SIM_AUDIT_COLS = [
+    ("writeback_format", "统计前写回"),
+    ("writeback_dtype", "仿真输出格式"),
+    ("input_dtype", "输入精度"),
+    ("dequant_dtype", "反量化精度"),
+    ("fp8_format", "FP8格式"),
+    ("zero_participates_in_alignment", "零乘积参与对阶"),
+    ("include_zero_in_c_alignment", "零C参与对阶"),
+    ("fp22_rounding", "FP22舍入"),
+    ("fp32_rounding", "FP32舍入"),
+    ("zero_participates_in_intra_alignment", "组内零乘积参与对阶"),
+    ("zero_participates_in_group_alignment", "组间零和组参与对阶"),
+    ("group_alignment", "组间对阶"),
+    ("c_rounding", "C舍入"),
+    ("c_base_exp_offset", "C基准指数偏移"),
+    ("bypass_c_when_partial_zero", "部分和为零时旁路C"),
+    ("bin_mode", "分段模式"),
+    ("bin_edges", "分段参数"),
+    ("x_sha256", "X SHA256"),
+    ("y_sha256", "Y SHA256"),
+]
+
 SIM_GLOBAL_COLS = [
     ("step_num", "步数(Step)"),
     ("step", "步目录"),
@@ -554,7 +583,13 @@ SIM_GLOBAL_COLS = [
     ("cosine_angle_deg", "全局夹角误差(°)"),
 ]
 
+SIM_GLOBAL_COLS.extend(SIM_AUDIT_COLS)
+SIM_GLOBAL_COLS.extend((key, key) for key in B200_DIAG_FIELDS)
+
 SIM_BINNED_COLS = [
+    ("rank", "Rank"),
+    ("zero_block_scale_mode", "全零块编码"),
+    *SIM_AUDIT_COLS,
     ("step_num", "步数(Step)"),
     ("layer", "层"),
     ("module", "模块"),
@@ -611,6 +646,7 @@ def _apply_cli_arch_overrides(scheme_configs: dict, args) -> dict:
     b200_rnd = getattr(args, "b200_fp32_rounding", None)
     a5_zintra = _parse_optional_bool(getattr(args, "a5_zero_in_intra", None))
     a5_zgroup = _parse_optional_bool(getattr(args, "a5_zero_in_group", None))
+    a5_offset = getattr(args, "a5_c_base_exp_offset", None)
     out = {}
     for key, cfg in scheme_configs.items():
         arch = cfg.architecture
@@ -620,6 +656,8 @@ def _apply_cli_arch_overrides(scheme_configs: dict, args) -> dict:
             if b200_rnd is not None:
                 arch = replace(arch, fp32_rounding=b200_rnd)
         elif arch.scheme in ("a5_mxfp8", "deepseek_v3_a5"):
+            if a5_offset is not None:
+                arch = replace(arch, c_base_exp_offset=a5_offset)
             if a5_zintra is not None:
                 arch = replace(arch, zero_participates_in_intra_alignment=a5_zintra)
             if a5_zgroup is not None:
@@ -663,6 +701,12 @@ def _discover_dirs(parent: Path, prefix: str) -> tuple[str, ...]:
     return tuple(sorted(p.name for p in parent.iterdir() if p.is_dir() and p.name.startswith(prefix)))
 
 
+def _step_layers(root, step, ranks, selection):
+    if selection == "all":
+        return sorted({layer for rank in ranks for layer in _discover_dirs(root / step / rank, "layer_")})
+    return tuple(x.strip() for x in selection.split(",") if x.strip())
+
+
 def run_sim_mode(args) -> None:
     bf16_root = Path(args.bf16_root).expanduser().resolve()
     output_root = Path(args.output_root).expanduser().resolve()
@@ -676,15 +720,14 @@ def run_sim_mode(args) -> None:
         raise RuntimeError(f"在 {bf16_root} 下未找到任何 step_* 目录")
 
     rank = args.rank
-    first_rank_dir = bf16_root / steps[0] / rank
-    avail_layers = _discover_dirs(first_rank_dir, "layer_")
-    layers = avail_layers if args.layers == "all" else tuple(x.strip() for x in args.layers.split(",") if x.strip())
     modules = tuple(x.strip() for x in args.modules.split(",") if x.strip())
     selected_experts = None if args.experts == "all" else tuple(int(x.strip()) for x in args.experts.split(",") if x.strip())
     cases = tuple(x.strip() for x in args.cases.split(",") if x.strip())
 
     all_scheme_cfgs = build_scheme_configs(
-        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode
+        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode,
+        writeback_format=getattr(args, "writeback_format", "none"),
+        b200_zero_diagnostics=getattr(args, "b200_zero_diagnostics", False),
     )
     if args.schemes == "all":
         scheme_configs = all_scheme_cfgs
@@ -697,7 +740,7 @@ def run_sim_mode(args) -> None:
 
     print(
         f"[DSV4.1 多步无偏性仿真] bf16_root={bf16_root}\n"
-        f"  steps={steps} | rank={rank} | layers={layers}\n"
+        f"  steps={steps} | rank={rank} | layers={args.layers}\n"
         f"  modules={modules} | experts={'all' if selected_experts is None else selected_experts}\n"
         f"  schemes={list(scheme_configs)} | cases={cases} | ref={ref_dtype} | zero_blk={zmode}",
         flush=True,
@@ -709,7 +752,7 @@ def run_sim_mode(args) -> None:
 
     for step in steps:
         step_num = _step_to_int(step)
-        for layer in layers:
+        for layer in _step_layers(bf16_root, step, (rank,), args.layers):
             for module in modules:
                 mod_dir = bf16_root / step / rank / layer / module
                 if not mod_dir.is_dir():
@@ -733,7 +776,6 @@ def run_sim_mode(args) -> None:
                 for tag, expert_id, input_batch in batches:
                     workload_dir = output_root / step / rank / layer / safe_key(tag)
                     dataset_results = {}
-                    case_hashes = input_batch.metadata.get("cases") or {}
                     print(f"\n=== [{step} | {layer} | {tag}] ===", flush=True)
                     for scheme_key, cfg in scheme_configs.items():
                         scheme_cfg = replace(
@@ -758,13 +800,7 @@ def run_sim_mode(args) -> None:
                                 "workload_id": f"{step}/{layer}/{tag}",
                             }
                             for r in res["unbiasedness"]:
-                                c_meta = case_hashes.get(r.get("case"), {})
-                                all_global_rows.append({
-                                    **prefix_meta,
-                                    "x_sha256": (c_meta.get("X") or {}).get("hash"),
-                                    "y_sha256": (c_meta.get("Y") or {}).get("hash"),
-                                    **r,
-                                })
+                                all_global_rows.append({**prefix_meta, **r})
                             for r in res["unbiasedness_binned"]:
                                 all_binned_rows.append({**prefix_meta, **r})
                         except Exception:
@@ -776,6 +812,10 @@ def run_sim_mode(args) -> None:
                     # 每完成一个 workload 即增量刷盘汇总表，防止中途中断丢结果
                     _write_sim_reports(output_root, all_global_rows, all_binned_rows)
 
+    if failed:
+        raise RuntimeError(f"以下任务失败：{', '.join(failed)}")
+    if not all_global_rows:
+        raise RuntimeError("sim 未匹配到可计算的输入，请检查 step、rank、层、模块和专家选择")
     print(
         f"\n完成！跨步无偏性总表已保存至：\n"
         f"  - {output_root / 'dsv41_steps_unbiasedness_summary.csv'}\n"
@@ -783,8 +823,6 @@ def run_sim_mode(args) -> None:
         f"  - {output_root / 'dsv41_steps_unbiasedness_report.xlsx'}",
         flush=True,
     )
-    if failed:
-        raise RuntimeError(f"以下任务失败：{', '.join(failed)}")
 
 
 # ============================================================
@@ -792,6 +830,7 @@ def run_sim_mode(args) -> None:
 # ============================================================
 
 TRAJ_GLOBAL_COLS = [
+    ("writeback_format", "统计前写回"),
     ("step_num", "步数(Step)"),
     ("step", "步目录"),
     ("layer", "层"),
@@ -859,8 +898,7 @@ def run_real_traj_mode(args) -> None:
     avail_steps = _discover_dirs(mxfp8_root, "step_")
     steps = avail_steps if args.steps == "all" else tuple(s.strip() for s in args.steps.split(",") if s.strip())
     rank = args.rank
-    avail_layers = _discover_dirs(mxfp8_root / steps[0] / rank, "layer_")
-    layers = avail_layers if args.layers == "all" else tuple(x.strip() for x in args.layers.split(",") if x.strip())
+    wb = getattr(args, 'writeback_format', 'none')
     modules = tuple(x.strip() for x in args.modules.split(",") if x.strip())
 
     tensor_specs = (
@@ -873,13 +911,13 @@ def run_real_traj_mode(args) -> None:
     binned_rows = []
 
     print(
-        f"[DSV4.1 真机轨迹对比 mxfp8 vs bf16] steps={steps} | layers={layers} | modules={modules}",
+        f"[DSV4.1 真机轨迹对比 mxfp8 vs bf16] steps={steps} | layers={args.layers} | modules={modules}",
         flush=True,
     )
 
     for step in steps:
         step_num = _step_to_int(step)
-        for layer in layers:
+        for layer in _step_layers(mxfp8_root, step, (rank,), args.layers):
             for module in modules:
                 bf_dir = bf16_root / step / rank / layer / module
                 mx_dir = mxfp8_root / step / rank / layer / module
@@ -911,8 +949,9 @@ def run_real_traj_mode(args) -> None:
                         mx_np = np.ascontiguousarray(mx_np.T)
 
                     same_routing = (bf_ends == mx_ends) if (bf_ends is not None or mx_ends is not None) else True
-                    dist_stats = _distribution_shift_stats(mx_np, bf_np)
+                    dist_stats = _distribution_shift_stats(apply_writeback(mx_np, wb), apply_writeback(bf_np, wb))
                     base_info = {
+                        "writeback_format": wb,
                         "step_num": step_num,
                         "step": step,
                         "layer": layer,
@@ -929,6 +968,9 @@ def run_real_traj_mode(args) -> None:
                             bf_np,
                             case=f"{step}/{layer}/{module}/{tname}",
                             reference_kind="bf16_trajectory_tensor",
+                            writeback_format=wb,
+                            bin_reference=bf_np,
+                            bin_reference_kind="bf16_trajectory_tensor",
                             bin_mode=DEFAULT_BIN_MODE,
                             bin_quantile_edges=DEFAULT_QUANTILE_EDGES,
                             bin_rms_ratio_edges=DEFAULT_RMS_RATIO_EDGES,
@@ -946,6 +988,7 @@ def run_real_traj_mode(args) -> None:
                         })
                         for b in b_list:
                             binned_rows.append({
+                                "writeback_format": wb,
                                 "step_num": step_num,
                                 "step": step,
                                 "layer": layer,
@@ -1000,6 +1043,42 @@ def run_real_traj_mode(args) -> None:
 # ============================================================
 
 
+def _update_rank_audit(state, rank, X, Y, case_meta, prepared, diagnostics):
+    """更新一个方案的前缀统计。只保留计数、rank 列表和流式摘要。"""
+    ranks = state.setdefault("ranks", [])
+    ranks.append(rank)
+    result = {"ranks_accum": tuple(ranks)}
+    for name, matrix in (("X", X), ("Y", Y)):
+        key = name.lower() + "_sha256"
+        digest = (case_meta.get(name) or {}).get("hash") or array_hash(matrix)
+        result["rank_" + key] = digest
+        # 单 rank 与 sim 共用原始哈希，多 rank 按顺序纳入 rank、形状与哈希。
+        stream = state.setdefault(key, hashlib.sha256())
+        record = json.dumps([rank, matrix.shape, digest], separators=(",", ":")) + "\n"
+        stream.update(record.encode("utf-8"))
+        result[key] = digest if len(ranks) == 1 else stream.hexdigest()
+
+    totals = state.setdefault("totals", {})
+    for side in ("left", "right"):
+        prefix = side + "_zero_block_"
+        if prepared.get(prefix + "total") is None:
+            result[prefix + "pct"] = None
+            continue
+        for key in (prefix + "count", prefix + "total"):
+            totals[key] = totals.get(key, 0) + prepared[key]
+        result[prefix + "pct"] = 100.0 * totals[prefix + "count"] / totals[prefix + "total"]
+
+    if diagnostics:
+        for key in B200_DIAG_COUNTS:
+            totals[key] = totals.get(key, 0) + diagnostics[key]
+        prefix = "zero_prod_raised_common_e_"
+        key = prefix + "max_delta"
+        totals[key] = max(totals.get(key, 0), diagnostics[key])
+        count = totals[prefix + "count"]
+        result[prefix + "mean_delta"] = totals[prefix + "sum_delta"] / count if count else 0.0
+    return {**result, **totals}
+
+
 def run_rank_accum_mode(args) -> None:
     """对同一步多个 rank 的 dA*A（权重梯度，形状跨 rank 严格一致）做流式累加，检验无偏 1/sqrt(R) 衰减。"""
     from mxfp8_c_accel import set_accel_options
@@ -1012,12 +1091,13 @@ def run_rank_accum_mode(args) -> None:
 
     avail_steps = _discover_dirs(bf16_root, "step_")
     steps = avail_steps if args.steps == "all" else tuple(s.strip() for s in args.steps.split(",") if s.strip())
-    layers = tuple(x.strip() for x in args.layers.split(",") if x.strip())
     modules = tuple(x.strip() for x in args.modules.split(",") if x.strip())
     selected_experts = None if args.experts == "all" else tuple(int(x.strip()) for x in args.experts.split(",") if x.strip())
 
     all_scheme_cfgs = build_scheme_configs(
-        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode
+        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode,
+        writeback_format=getattr(args, "writeback_format", "none"),
+        b200_zero_diagnostics=getattr(args, "b200_zero_diagnostics", False),
     )
     if args.schemes == "all":
         scheme_configs = all_scheme_cfgs
@@ -1039,9 +1119,9 @@ def run_rank_accum_mode(args) -> None:
             continue
         if len(ranks) == 1:
             print(f"[提示] {step} 下仅有单 rank {ranks}，将仅输出 1-rank 基准行（与 sim 模式同口径）", flush=True)
-        for layer in layers:
+        for layer in _step_layers(bf16_root, step, ranks, args.layers):
             for module in modules:
-                # 流式状态：(tag, scheme_key, scope) -> {"sum_out": fp64, "sum_ref": fp64, "rmse1": float}
+                # 每个专家和方案独立累计，两个参考共用同一份输出和审计信息。
                 acc_state = {}
                 for r_idx, rank in enumerate(ranks, start=1):
                     mod_dir = bf16_root / step / rank / layer / module
@@ -1059,8 +1139,6 @@ def run_rank_accum_mode(args) -> None:
                     for tag, expert_id, batch in batches:
                         _, X, Y = batch.pairs(("dA*A",))[0]
                         c_meta = (batch.metadata.get("cases") or {}).get("dA*A", {})
-                        x_hash = (c_meta.get("X") or {}).get("hash")
-                        y_hash = (c_meta.get("Y") or {}).get("hash")
                         for scheme_key, cfg in scheme_configs.items():
                             arch = cfg.architecture
                             fp8_fmt = cfg.case_fp8_formats["dA*A"]
@@ -1068,36 +1146,33 @@ def run_rank_accum_mode(args) -> None:
                                 "dA*A", X, Y, arch, fp8_fmt, reference_dtype=ref_dtype
                             )
                             R_pure, R0 = compute_reference_pair(prepared, X, Y, reference_dtype=ref_dtype)
-                            R_pure64 = R_pure.astype(np.float64, copy=False)
-                            R0_64 = R0.astype(np.float64, copy=False)
                             prepared.pop("X_dq", None)
                             prepared.pop("Y_dq", None)
                             out_val, _ = _simulate_for_scheme(prepared, arch, fp8_fmt)
-                            out64 = out_val.astype(np.float64)
-
-                            for scope, ref64 in (("pure", R_pure64), ("e2e", R0_64)):
-                                st_key = (tag, scheme_key, scope)
-                                if st_key not in acc_state:
-                                    acc_state[st_key] = {
-                                        "sum_out": np.zeros_like(ref64, dtype=np.float64),
-                                        "sum_ref": np.zeros_like(ref64, dtype=np.float64),
-                                        "count": 0,
-                                        "rmse1": None,
-                                    }
-                                st = acc_state[st_key]
-                                st["sum_out"] += out64
-                                st["sum_ref"] += ref64
-                                st["count"] += 1
-                                k_cnt = st["count"]
-                                avg_out = st["sum_out"] / k_cnt
-                                avg_ref = st["sum_ref"] / k_cnt
+                            diagnostics = b200_diagnostics(prepared, arch, fp8_fmt, cfg.b200_zero_diagnostics)
+                            st_key = (tag, scheme_key)
+                            if st_key not in acc_state:
+                                acc_state[st_key] = {
+                                    key: np.zeros_like(R0, dtype=np.float64)
+                                    for key in ("out", "pure", "e2e")
+                                }
+                            st = acc_state[st_key]
+                            if st["out"].shape != R0.shape or out_val.shape != R0.shape or R_pure.shape != R0.shape:
+                                raise ValueError(f"{step}/{layer}/{tag}/{rank} 跨 rank 输出形状不一致")
+                            audit = _update_rank_audit(st, rank, X, Y, c_meta, prepared, diagnostics)
+                            k_cnt = len(st["ranks"])
+                            # 每个 rank 独立写回后再用 FP64 累加，均值不重复舍入。
+                            st["out"] += apply_writeback(out_val, cfg.writeback_format)
+                            avg_out = st["out"] / k_cnt
+                            for scope, ref in (("pure", R_pure), ("e2e", R0)):
+                                st[scope] += apply_writeback(ref, cfg.writeback_format)
+                                avg_ref = st[scope] / k_cnt
                                 delta = avg_out - avg_ref
                                 rmse = float(np.sqrt(np.mean(delta * delta)))
-                                if st["rmse1"] is None:
-                                    st["rmse1"] = rmse
+                                rmse1 = st.setdefault("rmse1_" + scope, rmse)
                                 ub = compute_unbiasedness_stats(avg_out, avg_ref)
                                 ideal_decay = 1.0 / math.sqrt(k_cnt)
-                                actual_decay = (rmse / st["rmse1"]) if st["rmse1"] > 0.0 else None
+                                actual_decay = (rmse / rmse1) if rmse1 > 0.0 else None
                                 rows.append({
                                     "step": step,
                                     "layer": layer,
@@ -1106,11 +1181,14 @@ def run_rank_accum_mode(args) -> None:
                                     "scheme": scheme_key,
                                     "scope": scope,
                                     "reference_dtype": ref_dtype,
-                                    "zero_block_scale_mode": arch.zero_block_scale_mode,
-                                    "left_zero_block_pct": prepared.get("left_zero_block_pct"),
-                                    "right_zero_block_pct": prepared.get("right_zero_block_pct"),
-                                    "x_sha256": x_hash,
-                                    "y_sha256": y_hash,
+                                    "writeback_format": cfg.writeback_format,
+                                    "writeback_dtype": "fp64_restored_from_fp22" if arch.scheme == "h100_tensor_fp8" else "fp32",
+                                    "input_dtype": prepared["input_dtype"],
+                                    "dequant_dtype": ref_dtype,
+                                    "fp8_format": fp8_fmt,
+                                    "width_label": arch.width_label(),
+                                    **architecture_metadata(arch),
+                                    **audit,
                                     "n_ranks_accum": k_cnt,
                                     "rank_added": rank,
                                     "avg_rmse": rmse,
@@ -1121,6 +1199,8 @@ def run_rank_accum_mode(args) -> None:
                                 })
                     print(f"  [rank_accum] {step}/{layer}/{module} 已累计 {r_idx}/{len(ranks)} ({rank})", flush=True)
 
+    if not rows:
+        raise RuntimeError("rank_accum 未匹配到可计算的输入，请检查 step、rank、层、模块和专家选择")
     write_csv(output_root / "dsv41_rank_accum_unbiasedness.csv", rows)
     print(f"多 Rank 流式累加结果已保存至 {output_root / 'dsv41_rank_accum_unbiasedness.csv'}", flush=True)
 
@@ -1141,6 +1221,12 @@ def parse_args(argv=None):
     p.add_argument("--schemes", default="all", help="方案列表（逗号分隔或 all，例如 a5_mxfp8,b200_mxfp8）")
     p.add_argument("--reference-dtype", choices=("fp64", "fp32"), default=DEFAULT_REFERENCE_DTYPE,
                    help="参考矩阵乘与反量化精度：fp64（默认高精度参考）或 fp32（旧复现口径）")
+    p.add_argument("--writeback-format", choices=WRITEBACK_FORMATS, default="none",
+                   help="统计前对参考和输出使用相同写回方式，bf16 为直接 RNE，fp32_then_bf16 为两次舍入")
+    p.add_argument("--b200-zero-diagnostics", action="store_true",
+                   help="对 B200 有限位宽候选额外回放零乘积对阶事件，仿真耗时会增加")
+    p.add_argument("--a5-c-base-exp-offset", type=int, default=None, metavar="[-32,32]",
+                   help="覆盖 A5 的 C 基准指数偏移，默认按 C 舍入模式确定")
     p.add_argument("--zero-block-scale-mode", choices=("legacy_0x7f", "nvidia_0x00"), default="legacy_0x7f",
                    help="MXFP8 全零块 E8M0 scale 编码：legacy_0x7f（默认 0x7F）或 nvidia_0x00（按 amax=0 编为 0x00）")
     p.add_argument("--b200-zero-in-align", choices=("true", "false"), default=None,

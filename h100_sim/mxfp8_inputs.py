@@ -10,7 +10,7 @@ CASE_OPERANDS = {"A*W": ("A", "W"), "W*dA": ("W", "dA"), "dA*A": ("dA", "A")}
 
 
 def array_hash(array):
-    return hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
+    return hashlib.sha256(np.ascontiguousarray(array)).hexdigest()
 
 
 @dataclass

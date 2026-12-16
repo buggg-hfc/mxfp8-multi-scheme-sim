@@ -26,11 +26,13 @@ from mxfp8_error_metrics import (
     UNBIASEDNESS_METRICS,
     MetricContext,
     baseline_comparison,
+    apply_writeback,
     canonical_reference_dtype,
+    canonical_writeback_format,
     compute_reference_matmul,
     validate_bin_config,
 )
-from mxfp8_inputs import CASE_OPERANDS, basic_inputs
+from mxfp8_inputs import CASE_OPERANDS, array_hash, basic_inputs
 from mxfp8_quant import (
     canonical_fp8_format,
     deepseek_case_tile_shapes,
@@ -46,6 +48,7 @@ from mxfp8_reports import safe_key, write_csv, write_json
 from mxfp8_unified_arch_sim import (
     BLOCK_K,
     ArchConfig,
+    default_h100_config,
     format_a5_width_label,
     scheme_display_info,
     simulate_a5_matmul,
@@ -55,6 +58,7 @@ from mxfp8_unified_arch_sim import (
     simulate_matmul,
 )
 from mxfp8_unified_debug import (
+    diagnose_b200_zero_alignment,
     simulate_one_a5_output,
     simulate_one_b200_output,
     simulate_one_deepseek_v3_a5_output,
@@ -71,7 +75,7 @@ class ExperimentConfig:
     seed: int | None = 12345
     cpu_threads: int = 8
     cases: tuple = ("A*W", "W*dA", "dA*A")
-    architecture: ArchConfig = field(default_factory=ArchConfig)
+    architecture: ArchConfig = field(default_factory=default_h100_config)
     case_fp8_formats: dict = field(default_factory=lambda: {case: "e4m3" for case in CASE_OPERANDS})
     full_bit_sweep: bool = True
     sweep_bits: tuple = (13,)
@@ -99,6 +103,8 @@ class ExperimentConfig:
     print_debug_products: bool = True
     print_debug_rounds: bool = True
     check_debug_with_batch: bool = True
+    writeback_format: str = "none"
+    b200_zero_diagnostics: bool = False
 
     def __post_init__(self):
         if (self.mode not in ("debug", "full")
@@ -115,6 +121,7 @@ class ExperimentConfig:
             raise ValueError("CPU_THREADS>0，MAE_MARGIN 为有限非负数")
         if self.ulp_format not in ("bf16", "fp32"):
             raise ValueError("ULP_FORMAT 必须为 bf16 或 fp32")
+        object.__setattr__(self, "writeback_format", canonical_writeback_format(self.writeback_format))
         ref_dt = canonical_reference_dtype(self.reference_dtype)
         object.__setattr__(self, "reference_dtype", ref_dt)
         validate_bin_config(self.bin_mode, self.bin_quantile_edges, self.bin_rms_ratio_edges)
@@ -464,6 +471,51 @@ def error_binned_contribution_quant_rows(metadata, width_label, binned_metrics, 
     return rows
 
 
+# 汇总表与详细归因表共用同一组复现实验所需字段。
+AUDIT_FIELDS = (
+    "x_sha256", "y_sha256", "input_dtype", "dequant_dtype", "reference_dtype",
+    "writeback_dtype", "writeback_format", "fp8_format", "bin_mode", "bin_edges",
+    "zero_block_scale_mode", "zero_participates_in_alignment", "include_zero_in_c_alignment",
+    "fp22_rounding", "fp32_rounding", "group_alignment", "c_rounding", "c_base_exp_offset",
+    "zero_participates_in_intra_alignment", "zero_participates_in_group_alignment",
+    "bypass_c_when_partial_zero", "left_zero_block_pct", "right_zero_block_pct",
+    "left_zero_block_count", "left_zero_block_total", "right_zero_block_count", "right_zero_block_total",
+)
+B200_DIAG_COUNTS = (
+    "total_block_evals", "zero_prod_raised_common_e_count", "zero_prod_raised_common_e_sum_delta",
+    "all_zero_prod_block_count", "all_zero_prod_block_changed_c_count", "all_zero_prod_block_zeroed_c_count",
+)
+B200_DIAG_FIELDS = B200_DIAG_COUNTS + (
+    "zero_prod_raised_common_e_max_delta", "zero_prod_raised_common_e_mean_delta",
+)
+
+
+def architecture_metadata(arch):
+    return {
+        "zero_participates_in_alignment": arch.zero_participates_in_alignment,
+        "include_zero_in_c_alignment": arch.include_zero_in_c_alignment,
+        "fp22_rounding": arch.fp22_rounding,
+        "fp32_rounding": arch.fp32_rounding,
+        "zero_block_scale_mode": arch.zero_block_scale_mode,
+        "group_alignment": arch.group_alignment,
+        "c_rounding": arch.c_rounding,
+        "c_base_exp_offset": arch.effective_c_base_exp_offset() if arch.scheme in ("a5_mxfp8", "deepseek_v3_a5") else None,
+        "zero_participates_in_intra_alignment": arch.zero_participates_in_intra_alignment,
+        "zero_participates_in_group_alignment": arch.zero_participates_in_group_alignment,
+        "bypass_c_when_partial_zero": arch.bypass_c_when_partial_zero,
+    }
+
+
+def b200_diagnostics(prepared, arch, fp8_format, enabled):
+    if not enabled or arch.scheme != "b200_mxfp8" or arch.align_frac_bits is None:
+        return {}
+    diag = diagnose_b200_zero_alignment(
+        prepared["a"], prepared["sa"], prepared["b"], prepared["sb"], arch, fp8_format=fp8_format
+    )
+    # 原始输入全零块由量化前的值统计，不用 payload 覆盖。
+    return {key: diag[key] for key in B200_DIAG_FIELDS}
+
+
 def _unbiasedness_row(common, *, scope, role, width_label, metrics, is_default=False):
     """生成全局无偏性与方向偏移汇总表的一行（scope='pure'|'e2e', role='quant_only'|'baseline'|'candidate'）。"""
     row = {
@@ -474,10 +526,8 @@ def _unbiasedness_row(common, *, scope, role, width_label, metrics, is_default=F
         "format_label": common["format_label"],
         "scale_granularity_label": common["scale_granularity_label"],
         "scale_format": common.get("scale_format"),
-        "reference_dtype": common.get("reference_dtype"),
-        "zero_block_scale_mode": common.get("zero_block_scale_mode"),
-        "left_zero_block_pct": common.get("left_zero_block_pct"),
-        "right_zero_block_pct": common.get("right_zero_block_pct"),
+        **{key: common.get(key) for key in AUDIT_FIELDS},
+        **{key: common[key] for key in B200_DIAG_FIELDS if role == "candidate" and key in common},
         "width_label": width_label,
         "is_default": is_default,
         "M": common["M"],
@@ -504,11 +554,10 @@ def _unbiasedness_binned_rows(common, *, scope, role, width_label, binned_metric
             "scheme": common["scheme"],
             "format_label": common["format_label"],
             "scale_format": common.get("scale_format"),
-            "reference_dtype": common.get("reference_dtype"),
-            "zero_block_scale_mode": common.get("zero_block_scale_mode"),
+            **{key: common.get(key) for key in AUDIT_FIELDS},
             "width_label": width_label,
             "is_default": is_default,
-            "bin_mode": item["bin_mode"],
+            "bin_reference_kind": item["bin_reference_kind"],
             "bin_index": item["bin_index"],
             "bin_label": item["bin_label"],
             "bin_lo": item["bin_lo"],
@@ -583,19 +632,22 @@ def _debug_case(case, prepared, reference, baseline, output, context, config, de
             if base_trace["output_fp32"].view(np.uint32) != np.float32(baseline[row, col]).view(np.uint32):
                 raise AssertionError(f"{case}: B200 精确基线 debug 与 batch 位模式不同")
 
-    error = float(trace["output"]) - float(reference[row, col])
-    baseline_value = float(base_trace["output"])
+    measured = apply_writeback([trace["output"], base_trace["output"]], config.writeback_format)
+    measured_ref = float(context.reference[row, col])
+    error = float(measured[0]) - measured_ref
+    baseline_value = float(measured[1])
     trace.update(
         case=case, row=row, col=col,
         reference_dtype=config.reference_dtype,
         reference_kind=context.reference_kind,
-        R_reference_matmul=float(reference[row, col]),
+        writeback_format=config.writeback_format, measured_output=float(measured[0]),
+        measured_reference=measured_ref, R_reference_matmul=float(reference[row, col]),
         B_exact_alignment=baseline_value, error_vs_R=error,
         absolute_error_vs_R=abs(error), relative_error_vs_R=abs(error) / context.rel_denominator[row, col],
         debug_batch_checked=config.check_debug_with_batch,
     )
-    print(f"debug [{arch.scheme}] {case}[{row},{col}]: R({config.reference_dtype})={reference[row,col]:.12e}, "
-          f"B={baseline[row,col]:.12e}, output={output[row,col]:.12e}, error={error:.12e}", flush=True)
+    print(f"debug [{arch.scheme}] {case}[{row},{col}]: R({config.reference_dtype}, wb={config.writeback_format})={measured_ref:.12e}, "
+          f"B={baseline_value:.12e}, output={measured[0]:.12e}, error={error:.12e}", flush=True)
     focus = trace["focus_trace"]
     if config.print_debug_products and focus and focus.get("operands"):
         for item in focus["operands"]:
@@ -677,15 +729,18 @@ def _prepare_case_operands(case, X, Y, arch: ArchConfig, fp8_format: str, *,
         Y_dq = dequantize_mxfp8(b, sb, axis=0, fp8_format=fp8_format, out_dtype=dq_dtype)
         # 按原始非零性统计 32 项全零块比例（不以 scale==0x00 作为判定条件）
         k_blocks = X_pad.shape[1] // BLOCK_K
-        left_zero_blk_pct = float(100.0 * np.mean(np.all(X_pad.reshape(M_orig, k_blocks, BLOCK_K) == 0.0, axis=2)))
-        right_zero_blk_pct = float(100.0 * np.mean(np.all(Y_pad.reshape(k_blocks, BLOCK_K, N_orig) == 0.0, axis=1)))
+        left_zero = np.all(X_pad.reshape(M_orig, k_blocks, BLOCK_K) == 0.0, axis=2)
+        right_zero = np.all(Y_pad.reshape(k_blocks, BLOCK_K, N_orig) == 0.0, axis=1)
         return {
             "a": a, "sa": sa, "b": b, "sb": sb, "X_dq": X_dq, "Y_dq": Y_dq,
             "M_orig": M_orig, "N_orig": N_orig, "K_orig": K_orig,
             "M_pad": X_pad.shape[0], "N_pad": Y_pad.shape[1], "K_pad": X_pad.shape[1],
             "left_scale_granularity": "1x32", "right_scale_granularity": "32x1",
             "reference_dtype": ref_dtype, "dequant_dtype": ref_dtype, "input_dtype": input_dtype,
-            "left_zero_block_pct": left_zero_blk_pct, "right_zero_block_pct": right_zero_blk_pct,
+            "left_zero_block_count": int(left_zero.sum()), "left_zero_block_total": int(left_zero.size),
+            "right_zero_block_count": int(right_zero.sum()), "right_zero_block_total": int(right_zero.size),
+            "left_zero_block_pct": float(100.0 * left_zero.mean()),
+            "right_zero_block_pct": float(100.0 * right_zero.mean()),
         }
     raise ValueError(f"Unsupported scheme: {arch.scheme!r}")
 
@@ -763,6 +818,7 @@ def run_experiment(config, *, input_batch=None):
         "reference_dtype": ref_dtype,
         "dequant_dtype": ref_dtype,
         "writeback_dtype": writeback_dtype,
+        "writeback_format": config.writeback_format,
         "zero_block_scale_mode": arch_default.zero_block_scale_mode,
         "c_base_exp_offset": arch_default.effective_c_base_exp_offset() if arch_default.scheme in ("a5_mxfp8", "deepseek_v3_a5") else None,
         "tail_policy": "zero_pad",
@@ -834,6 +890,7 @@ def run_experiment(config, *, input_batch=None):
                 flush=True,
             )
             bin_kwargs = {
+                "writeback_format": config.writeback_format,
                 "bin_mode": config.bin_mode,
                 "bin_quantile_edges": config.bin_quantile_edges,
                 "bin_rms_ratio_edges": config.bin_rms_ratio_edges,
@@ -848,6 +905,7 @@ def run_experiment(config, *, input_batch=None):
                 ulp_format=config.ulp_format,
                 case=case,
                 reference_kind=e2e_ref_kind,
+                bin_reference=R0 if config.writeback_format != "none" else None,
                 bin_reference_kind=e2e_ref_kind,
                 **bin_kwargs,
             )
@@ -871,6 +929,7 @@ def run_experiment(config, *, input_batch=None):
                     cache[architecture] = {
                         "output": value,
                         "internal_acc": raw_acc,
+                        "diagnostics": b200_diagnostics(prepared, architecture, fp8_format, config.b200_zero_diagnostics),
                         "metrics": context.evaluate(value),
                         "quant_metrics": _report_metrics(value, quant_context),
                         "binned": context.evaluate_binned(value),
@@ -884,7 +943,14 @@ def run_experiment(config, *, input_batch=None):
             baseline_quant_metrics = baseline["quant_metrics"]
             baseline_quant_binned = baseline["quant_binned"]
 
+            # 在 .pt 和 .npy 入口复用按实际 GEMM 方向生成的哈希；内存批次直接计算。
+            case_meta = (batch.metadata.get("cases") or {}).get(case, {})
             common = {
+                "x_sha256": (case_meta.get("X") or {}).get("hash") or array_hash(X),
+                "y_sha256": (case_meta.get("Y") or {}).get("hash") or array_hash(Y),
+                "writeback_format": config.writeback_format,
+                "bin_mode": context.bin_mode,
+                "bin_edges": context.bin_quantile_edges if context.bin_mode == "quantile" else context.bin_rms_ratio_edges,
                 "case": case,
                 "M": prepared["M_orig"],
                 "N": prepared["N_orig"],
@@ -899,17 +965,7 @@ def run_experiment(config, *, input_batch=None):
                 "left_scale_granularity": prepared["left_scale_granularity"],
                 "right_scale_granularity": prepared["right_scale_granularity"],
                 "tile_k": arch_default.tile_k if arch_default.scheme in ("deepseek_v3_fp8", "deepseek_v3_a5") else BLOCK_K,
-                "zero_participates_in_alignment": arch_default.zero_participates_in_alignment,
-                "include_zero_in_c_alignment": arch_default.include_zero_in_c_alignment,
-                "fp22_rounding": arch_default.fp22_rounding,
-                "fp32_rounding": arch_default.fp32_rounding,
-                "zero_block_scale_mode": arch_default.zero_block_scale_mode,
-                "group_alignment": arch_default.group_alignment,
-                "c_rounding": arch_default.c_rounding,
-                "c_base_exp_offset": arch_default.effective_c_base_exp_offset() if arch_default.scheme in ("a5_mxfp8", "deepseek_v3_a5") else None,
-                "zero_participates_in_intra_alignment": arch_default.zero_participates_in_intra_alignment,
-                "zero_participates_in_group_alignment": arch_default.zero_participates_in_group_alignment,
-                "bypass_c_when_partial_zero": arch_default.bypass_c_when_partial_zero,
+                **architecture_metadata(arch_default),
                 "X_tensor_scale": float(prepared["sa"]) if arch_default.scheme == "h100_tensor_fp8" else None,
                 "Y_tensor_scale": float(prepared["sb"]) if arch_default.scheme == "h100_tensor_fp8" else None,
                 "scale_ab": prepared.get("gain"),
@@ -917,8 +973,7 @@ def run_experiment(config, *, input_batch=None):
                 "dequant_dtype": ref_dtype,
                 "reference_dtype": ref_dtype,
                 "writeback_dtype": writeback_dtype,
-                "left_zero_block_pct": prepared.get("left_zero_block_pct"),
-                "right_zero_block_pct": prepared.get("right_zero_block_pct"),
+                **{key: value for key, value in prepared.items() if "_zero_block_" in key},
                 "reference_kind": pure_ref_kind,
                 "baseline_kind": baseline_kind,
                 "baseline_rounding": baseline_rounding,
@@ -931,6 +986,7 @@ def run_experiment(config, *, input_batch=None):
             selected_quant = selected["quant_metrics"]
             summary_rows.append({
                 **common,
+                **selected["diagnostics"],
                 "P": arch_default.width_label(),
                 "align_frac_bits": arch_default.width_label(),
                 **selected["metrics"],
@@ -994,6 +1050,7 @@ def run_experiment(config, *, input_batch=None):
                     c = baseline_comparison(result["metrics"]["err_mean"], baseline["metrics"]["err_mean"], config.mae_margin)
                     case_rows.append({
                         **common,
+                        **result["diagnostics"],
                         "stage": arch_default.scheme,
                         "P": w_label,
                         "align_frac_bits": w_label,
@@ -1052,23 +1109,25 @@ def run_experiment(config, *, input_batch=None):
                 (arch, result) for arch, result in cache.items()
                 if arch != baseline_architecture or arch == arch_default
             ]
-            base_out64 = baseline["output"].astype(np.float64)
+            base_out64 = apply_writeback(baseline["output"], config.writeback_format)
             for arch, result in candidate_results:
                 w_label = arch.width_label()
                 is_def = arch == arch_default
-                diff_vs_base = result["output"].astype(np.float64) - base_out64
+                candidate_common = {**common, **result["diagnostics"]}
+                diff_vs_base = apply_writeback(result["output"], config.writeback_format) - base_out64
                 direct_vs_base = {
                     "rmse": float(np.sqrt(np.mean(diff_vs_base * diff_vs_base))),
                     "mae": float(np.mean(np.abs(diff_vs_base))),
                 }
+                del diff_vs_base
                 quant_common = {
-                    **common,
+                    **candidate_common,
                     "reference_kind": e2e_ref_kind,
                     "relative_floor": quant_context.rel_floor,
                     "kl_bucket_count": quant_context.n_bins,
                 }
                 contributions.extend(error_contribution_rows(
-                    common, w_label, result["metrics"], baseline["metrics"],
+                    candidate_common, w_label, result["metrics"], baseline["metrics"],
                     arch=arch, is_default=is_def, direct_vs_baseline=direct_vs_base,
                 ))
                 contributions_quant.extend(error_contribution_quant_rows(
@@ -1078,7 +1137,7 @@ def run_experiment(config, *, input_batch=None):
                     arch=arch, is_default=is_def, direct_vs_baseline=direct_vs_base,
                 ))
                 binned_contributions.extend(error_binned_contribution_rows(
-                    common, w_label, result["binned"], baseline["binned"],
+                    candidate_common, w_label, result["binned"], baseline["binned"],
                     arch=arch, is_default=is_def,
                 ))
                 binned_contributions_quant.extend(error_binned_contribution_quant_rows(
@@ -1088,26 +1147,28 @@ def run_experiment(config, *, input_batch=None):
                     arch=arch, is_default=is_def,
                 ))
                 unbiasedness_rows.append(_unbiasedness_row(
-                    common, scope="pure", role="candidate", width_label=w_label,
+                    candidate_common, scope="pure", role="candidate", width_label=w_label,
                     metrics=result["metrics"], is_default=is_def,
                 ))
                 unbiasedness_rows.append(_unbiasedness_row(
-                    common, scope="e2e", role="candidate", width_label=w_label,
+                    candidate_common, scope="e2e", role="candidate", width_label=w_label,
                     metrics=result["quant_metrics"], is_default=is_def,
                 ))
                 unbiasedness_binned_rows.extend(_unbiasedness_binned_rows(
-                    common, scope="pure", role="candidate", width_label=w_label,
+                    candidate_common, scope="pure", role="candidate", width_label=w_label,
                     binned_metrics=result["binned"], is_default=is_def,
                 ))
                 unbiasedness_binned_rows.extend(_unbiasedness_binned_rows(
-                    common, scope="e2e", role="candidate", width_label=w_label,
+                    candidate_common, scope="e2e", role="candidate", width_label=w_label,
                     binned_metrics=result["quant_binned"], is_default=is_def,
                 ))
 
             if config.save_results:
                 if config.save_outputs_npz:
                     prefix = safe_key(case)
+                    measured = apply_writeback(selected["output"], config.writeback_format)
                     arrays.update({
+                        f"{prefix}_writeback_format": np.array(config.writeback_format),
                         f"{prefix}_X_fp8_codes": prepared["a"],
                         f"{prefix}_Y_fp8_codes": prepared["b"],
                         f"{prefix}_X_scales": prepared["sa"],
@@ -1118,9 +1179,16 @@ def run_experiment(config, *, input_batch=None):
                         f"{prefix}_R": R,
                         f"{prefix}_B": baseline["output"],
                         f"{prefix}_output": selected["output"],
-                        f"{prefix}_error_vs_R": selected["output"].astype(np.float64) - R,
-                        f"{prefix}_error_vs_R0": selected["output"].astype(np.float64) - R0,
+                        f"{prefix}_error_vs_R": measured - context.reference,
+                        f"{prefix}_error_vs_R0": measured - quant_context.reference,
                     })
+                    if config.writeback_format != "none":
+                        arrays.update({
+                            f"{prefix}_measured_output": measured,
+                            f"{prefix}_measured_R": context.reference,
+                            f"{prefix}_measured_R0": quant_context.reference,
+                            f"{prefix}_measured_B": base_out64,
+                        })
                     if config.save_all_outputs:
                         arrays[f"{prefix}_PNone_output"] = baseline["output"]
                         for arch, result in candidate_results:

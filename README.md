@@ -36,7 +36,7 @@
 
 ## 主要统计指标与评测口径
 
-- **参考精度与口径分离**：默认使用 **FP64** 反量化与矩阵乘生成纯计算参考 `R = X_dq64 @ Y_dq64` 与端到端参考 `R0 = X64 @ Y64`（保留 `--reference-dtype fp32` 复现旧口径）；`sim` 与 `rank_accum` 共用同一参考构造逻辑；支持 `writeback_format`（`none` / `fp32` / `bf16`）显式写回对照。
+- **参考精度与写回** 默认以 FP64 反量化并计算纯计算参考 `R = X_dq64 @ Y_dq64` 和端到端参考 `R0 = X64 @ Y64`。`--reference-dtype fp32` 可复现旧参考。`sim` 与 `rank_accum` 共用参考构造逻辑，`--writeback-format` 单独控制统计前的写回。
 - **基础与分布误差**：MAE、MERE、MARE、RMSE、NRMSE、KL 散度、A5/B200 误差比值，以及按高精度参考值 `|R0|` 的绝对值分段统计（百分比分位 / 绝对阈值）；对阶归因显式记录相对同舍入基线的有符号指标增量与非负直接扰动 `direct_vs_baseline_rmse` / `direct_vs_baseline_mae`。
 - **无偏性与五类方向/置零分解**：`E[Δ]`、`E[Δ]/RMSE`、`t_bias`、`E[sign(R)·Δ]`、`scale_bias (α - 1)`、`signed_rel_bias`、余弦夹角 `angle_deg`、临界步数 `T_crit = Var / Bias²`，以及在非零参考上合计 100% 的五类互斥比例（`sign_flip_pct` 严格异号率、`zeroed_pct` 置零率、`same_sign_amplified_pct`、`same_sign_shrunk_pct`、`same_sign_equal_pct`）+ `n_ref_zero_nonzero_out`（`R=0 且 Y≠0` 计数）。
 
@@ -70,15 +70,34 @@ python3 mxfp8_dsv41_pt_runner.py \
   --steps step_0001,step_0015,step_0030 \
   --layers layer_00,layer_03,layer_06,layer_09 \
   --reference-dtype fp64 \
+  --writeback-format none \
   --zero-block-scale-mode legacy_0x7f \
   --no-save-per-run
 
-# 可选 B200 / A5 消融开关（默认保持原有硬件假设不变）：
+# 可选 B200 / A5 消融开关，默认沿用原有硬件假设
 #   --zero-block-scale-mode {legacy_0x7f,nvidia_0x00}
 #   --b200-zero-in-align {true,false}
 #   --b200-fp32-rounding {rne,rz}
 #   --a5-zero-in-intra {true,false}
 #   --a5-zero-in-group {true,false}
+#   --a5-c-base-exp-offset -3  # 取值范围为 -32 至 32
+#   --b200-zero-diagnostics
 ```
 
-> 说明：首次运行会在 `h100_sim/` 下自动调用本地 `gcc` 编译 OpenMP 加速动态库（`.so`，已加入 `.gitignore`）。兼容 Python 3.8+ 与 GCC 5.4+。
+### 4. 写回、跨方案对比与多 rank 统计
+
+| `--writeback-format` | 统计前对参考和输出执行的操作 |
+|---|---|
+| `none`（默认） | 保留原值 |
+| `fp32` | 转为 FP32 |
+| `bf16` | 直接舍入至 BF16，恰好位于中点时取偶数 |
+| `fp32_then_bf16` | 先转为 FP32，再舍入至 BF16，复现旧版 `apply_writeback(..., "bf16")` 的路径 |
+
+例如 `1 + 2**-8 + 2**-25` 直接写回 BF16 为 `1.0078125`，经 FP32 中转后为 `1.0`。分段始终使用写回前的 `|R0|`。`writeback_dtype` 表示仿真器自身的输出格式，`writeback_format` 表示额外写回。随机输入和 NumPy 文件入口可在 `mxfp8_unified_arch_test.py` 设置 `WRITEBACK_FORMAT` 和 `B200_ZERO_DIAGNOSTICS`。
+
+- 同一 case 的跨方案对比会检查参考精度、写回方式、输入形状、精度与哈希、分段配置。分段对比还会核对各段参考、边界和元素数。请把相同输入与统计配置的运行放在同一目录。新旧结果发生冲突时转换会报错。旧表缺少哈希、维度或参考精度时仍可单独读取，跨方案比值显示为 `/`。
+- 使用 `--no-save-per-run` 时，跨步 CSV 和 XLSX 仍保留输入哈希、写回和对阶参数。`--b200-zero-diagnostics` 会额外回放 B200 有限位宽候选，统计零乘积抬高公共指数的次数和阶数，以及全零乘积块改变或清空旧 C 的次数。这会增加耗时，建议先对异常样本启用。计数对应整个矩阵，在 pure 和 e2e 行中相同，请勿重复相加。
+- `--mode rank_accum --steps all --layers all` 按步扫描各 rank 的层目录，对同一专家实际参与的 rank 逐个写回，再用 FP64 累加并求均值。零块比例为累计零块数除以累计块数，允许不同 rank 的 K 不同。`ranks_accum` 记录参与顺序，`rank_x_sha256` 和 `rank_y_sha256` 记录本次加入的输入。单 rank 的 `x_sha256` 和 `y_sha256` 与 `sim` 一致，多 rank 则对每侧按顺序拼接的 `[rank, shape, sha256]` 紧凑 JSON 行（每行含换行符）取 SHA256。
+- `ArchConfig(scheme=...)` 与对应方案工厂使用相同默认值。B200 默认 P=25，A5 默认 I18/G23/C23，零 C 默认不参与选阶。仍可显式设置位宽、`include_zero_in_c_alignment=True` 等参数进行消融。
+
+> 首次运行会在 `h100_sim/` 下自动调用本地 `gcc` 编译 OpenMP 加速动态库（`.so`，已加入 `.gitignore`）。兼容 Python 3.8+ 与 GCC 5.4+。

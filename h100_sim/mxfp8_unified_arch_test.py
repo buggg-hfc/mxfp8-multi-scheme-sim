@@ -19,7 +19,7 @@ from pathlib import Path
 
 from mxfp8_reports import write_csv
 from mxfp8_unified_arch_sim import ArchConfig, SCHEMES, default_arch_config
-from mxfp8_unified_experiments import ExperimentConfig, run_experiment
+from mxfp8_unified_experiments import AUDIT_FIELDS, B200_DIAG_FIELDS, ExperimentConfig, run_experiment
 
 # ============================================================
 # 1. 方案选择与各方案待测位宽（自定义位宽只需改这里）
@@ -110,6 +110,8 @@ B200_INCLUDE_ZERO_IN_C_ALIGNMENT = False
 FULL_BIT_SWEEP = True             # True：遍历 SCHEME_WIDTH_CONFIG[scheme] 中全部位宽；False：仅跑首项默认位宽
 MAE_MARGIN = 0.01
 ULP_FORMAT = "bf16"               # bf16 / fp32（仅规定 ULP 间隔，不隐式改变输出写回）
+WRITEBACK_FORMAT = "none"         # none / fp32 / bf16（直接 RNE）/ fp32_then_bf16
+B200_ZERO_DIAGNOSTICS = False     # 额外逐块回放，仅在诊断异常样本时开启
 REFERENCE_DTYPE = "fp64"          # "fp64"（默认高精度参考）或 "fp32"（旧复现口径）
 RATIO_EPS = 1e-30                 # A5/GPU 对标误差比值（MARE比/MERE比/RMSE比）防除 0 下界
 # 统一按原始未量化高精度真值 |R0| 分段统计（纯计算与端到端共享同一批分段元素，保证五套方案公平对标）：
@@ -259,7 +261,8 @@ def _build_arch_and_widths(scheme, *, scale_format=None, zero_block_scale_mode=N
 
 
 def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=False,
-                 reference_dtype=None, zero_block_scale_mode=None):
+                 reference_dtype=None, zero_block_scale_mode=None,
+                 writeback_format=None, b200_zero_diagnostics=None):
     if scheme is None:
         if not ENABLED_SCHEMES:
             raise ValueError("ENABLED_SCHEMES 不能为空")
@@ -283,6 +286,8 @@ def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=Fa
         full_bit_sweep=FULL_BIT_SWEEP, sweep_bits=sweep_bits, a5_candidates=a5_candidates,
         mae_margin=MAE_MARGIN, ulp_format=ULP_FORMAT,
         reference_dtype=REFERENCE_DTYPE if reference_dtype is None else reference_dtype,
+        writeback_format=WRITEBACK_FORMAT if writeback_format is None else writeback_format,
+        b200_zero_diagnostics=B200_ZERO_DIAGNOSTICS if b200_zero_diagnostics is None else b200_zero_diagnostics,
         bin_mode=BIN_MODE, bin_quantile_edges=BIN_QUANTILE_EDGES, bin_rms_ratio_edges=BIN_RMS_RATIO_EDGES,
         make_plot=MAKE_PLOT,
         show_mean_max_overlay=SHOW_MEAN_MAX_OVERLAY, plot_y_limits=PLOT_Y_LIMITS,
@@ -297,7 +302,8 @@ def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=Fa
 
 
 def build_scheme_configs(schemes=None, *, input_k=None, file_inputs=False,
-                         reference_dtype=None, zero_block_scale_mode=None):
+                         reference_dtype=None, zero_block_scale_mode=None,
+                         writeback_format=None, b200_zero_diagnostics=None):
     selected = tuple(ENABLED_SCHEMES if schemes is None else schemes)
     if not selected:
         raise ValueError("至少需要启用一个仿真方案")
@@ -309,11 +315,13 @@ def build_scheme_configs(schemes=None, *, input_k=None, file_inputs=False,
                 configs[run_key] = build_config(
                     scheme, scale_format=sfmt, input_k=input_k, file_inputs=file_inputs,
                     reference_dtype=reference_dtype, zero_block_scale_mode=zero_block_scale_mode,
+                    writeback_format=writeback_format, b200_zero_diagnostics=b200_zero_diagnostics,
                 )
         else:
             configs[scheme] = build_config(
                 scheme, input_k=input_k, file_inputs=file_inputs,
                 reference_dtype=reference_dtype, zero_block_scale_mode=zero_block_scale_mode,
+                writeback_format=writeback_format, b200_zero_diagnostics=b200_zero_diagnostics,
             )
     return configs
 
@@ -369,6 +377,18 @@ def write_scheme_comparison(scheme_results, output_file, *, ratio_eps=None):
     eps = RATIO_EPS if ratio_eps is None else float(ratio_eps)
     if eps <= 0:
         raise ValueError(f"ratio_eps 必须为正数，实际为 {eps!r}")
+    # 先核对纯计算、端到端以及各候选的原始输入，不能用方案各自的补齐形状比较。
+    fields = ("reference_dtype", "writeback_format", "M", "N", "K", "input_dtype",
+              "x_sha256", "y_sha256", "bin_mode", "bin_edges")
+    seen = {}
+    for run_key, res in scheme_results.items():
+        for table in ("contributions", "contributions_quant"):
+            for row in res.get(table, []):
+                case = row["case"]
+                other, expected = seen.setdefault(case, (run_key, row))
+                for key in fields:
+                    if row.get(key) is None or row[key] != expected.get(key):
+                        raise ValueError(f"{case} 跨方案比较 {other} 与 {run_key} 的 {key} 缺失或不一致")
     scheme_refs = _extract_scheme_references(scheme_results)
 
     rows = []
@@ -409,6 +429,7 @@ def write_scheme_comparison(scheme_results, output_file, *, ratio_eps=None):
                 "case": case,
                 "scheme": run_key,
                 "ratio_ref_scheme": ref_key,
+                **{key: meta.get(key) for key in AUDIT_FIELDS + B200_DIAG_FIELDS},
                 "scale_format": meta.get("scale_format"),
                 "format_label": meta.get("format_label"),
                 "scale_granularity_label": meta.get("scale_granularity_label"),

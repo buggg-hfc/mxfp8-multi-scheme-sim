@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 import numpy as np
 
 from mxfp8_quant import (
@@ -152,13 +153,14 @@ def scheme_display_info(config: ArchConfig, fp8_format: str, case: str | None = 
 
 @dataclass(frozen=True)
 class ArchConfig:
-    align_frac_bits: int | None = 13
+    # None 表示精确对阶，须与未指定位宽的情况区分。
+    align_frac_bits: int | None | Literal["auto"] = "auto"
     zero_participates_in_alignment: bool = True
-    include_zero_in_c_alignment: bool = True
+    include_zero_in_c_alignment: bool = False
     fp22_rounding: str = "rne"
     # 多方案扩展字段（默认值 100% 兼容旧版 h100_tensor_fp8）
     scheme: str = "h100_tensor_fp8"
-    scale_format: str = "fp32"
+    scale_format: str = "auto"
     tile_k: int = DEEPSEEK_TILE_SIZE
     fp32_rounding: str = "rne"
     zero_block_scale_mode: str = "legacy_0x7f"
@@ -176,6 +178,10 @@ class ArchConfig:
     def __post_init__(self):
         if self.scheme not in SCHEMES:
             raise ValueError(f"scheme must be one of {SCHEMES}, got {self.scheme!r}")
+        if self.align_frac_bits == "auto":
+            object.__setattr__(self, "align_frac_bits", 25 if self.scheme == "b200_mxfp8" else 13)
+        if self.scale_format == "auto":
+            object.__setattr__(self, "scale_format", "e8m0" if self.scheme in ("a5_mxfp8", "b200_mxfp8") else "fp32")
         for name in ("align_frac_bits", "intra_frac_bits", "inter_frac_bits", "c_align_frac_bits"):
             val = getattr(self, name)
             if val is not None and (isinstance(val, bool) or not isinstance(val, int) or not 0 <= val <= 40):

@@ -6,6 +6,8 @@ Run from repository root:
 from __future__ import annotations
 
 import csv
+import json
+import zipfile
 import math
 import os
 import subprocess
@@ -14,6 +16,7 @@ import tempfile
 import types
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -50,7 +53,7 @@ from mxfp8_unified_arch_sim import (
     simulate_deepseek_v3_matmul,
     simulate_matmul,
 )
-from mxfp8_unified_arch_test import build_config
+from mxfp8_unified_arch_test import build_config, write_scheme_comparison
 from mxfp8_unified_debug import (
     diagnose_b200_zero_alignment,
     simulate_one_a5_output,
@@ -60,6 +63,7 @@ from mxfp8_unified_debug import (
     simulate_one_output,
 )
 from mxfp8_unified_experiments import (
+    ExperimentConfig,
     _baseline_architecture_for,
     _prepare_case_operands,
     _simulate_for_scheme,
@@ -226,6 +230,28 @@ def test_issue1_unbiasedness_5way_and_writeback():
     print("[PASS] test_issue1_unbiasedness_5way_and_writeback")
 
 
+def test_issue1_direct_bf16_writeback():
+    # Every adjacent finite BF16 pair, including subnormals and exponent transitions.
+    values = (np.arange(0x7F80, dtype=np.uint32) << 16).view(np.float32).astype(np.float64)
+    lo, hi = values[:-1], values[1:]
+    midpoint = (lo + hi) / 2
+    even = np.where(np.arange(lo.size) % 2 == 0, lo, hi)
+    for sign in (1, -1):
+        for arr, expected in ((np.nextafter(midpoint, lo), lo), (midpoint, even),
+                              (np.nextafter(midpoint, hi), hi)):
+            result = apply_writeback(sign * arr, "bf16")
+            np.testing.assert_array_equal(result.view(np.uint64), (sign * expected).view(np.uint64))
+    with np.testing.assert_raises(ValueError):
+        apply_writeback([2.0 ** 128 - 2.0 ** 119], "bf16")
+    ref = np.array([1 + 2.0 ** -8 + 2.0 ** -25])
+    assert apply_writeback(ref, "bf16").item() == 1.0078125
+    assert apply_writeback(ref, "fp32_then_bf16").item() == 1.0
+    for fmt, pct in (("bf16", 0.0), ("fp32_then_bf16", 100.0)):
+        stats = MetricContext(ref, writeback_format=fmt).evaluate(np.ones(1))
+        assert stats["same_sign_equal_pct"] == pct
+    print("[PASS] test_issue1_direct_bf16_writeback")
+
+
 def test_issue1_fp64_reference_and_same_rounding_baseline():
     assert DEFAULT_REFERENCE_DTYPE == "fp64"
     for scheme in ("h100_tensor_fp8", "deepseek_v3_fp8", "deepseek_v3_a5", "a5_mxfp8", "b200_mxfp8"):
@@ -331,6 +357,65 @@ def test_issue1_end_to_end_experiment_and_results_parser():
     print("[PASS] test_issue1_end_to_end_experiment_and_results_parser")
 
 
+def test_issue1_reject_mixed_comparisons():
+    from mxfp8_inputs import InputBatch
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import fp8_error_contributions_to_results_H100 as parser
+
+    rng = np.random.default_rng(12)
+    batch = InputBatch("tiny", *[_bf16(rng.normal(size=(5, 35))) for _ in range(3)], {})
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        results, pairs = {}, []
+        for scheme, dtype in (("a5_mxfp8", "fp64"), ("b200_mxfp8", "fp32")):
+            cfg = build_config(scheme, file_inputs=True, reference_dtype=dtype, writeback_format="bf16")
+            cfg = replace(cfg, output_root=root / scheme, cases=("A*W",), make_plot=False,
+                          save_outputs_npz=True, cpu_threads=2)
+            res = results[scheme] = run_experiment(cfg, input_batch=batch)
+            path = Path(res["output_dir"])
+            with np.load(path / "outputs.npz") as arrays:
+                measured = apply_writeback(arrays["A_W_output"], "bf16")
+                np.testing.assert_array_equal(measured, arrays["A_W_measured_output"])
+                np.testing.assert_array_equal(arrays["A_W_error_vs_R0"],
+                                              measured - apply_writeback(arrays["A_W_R0"], "bf16"))
+                delta = measured - apply_writeback(arrays["A_W_B"], "bf16")
+                assert res["contributions"][0]["direct_vs_baseline_rmse"] == np.sqrt(np.mean(delta ** 2))
+            pairs.append((scheme, *[parser.load_binned_dataset(path / name)[1] for name in
+                                     ("error_binned_contributions.csv", "error_binned_contributions_quant.csv")]))
+        target = root / "scheme_comparison.csv"
+        with np.testing.assert_raises_regex(ValueError, "reference_dtype"):
+            write_scheme_comparison(results, target)
+        assert not target.exists()
+        with np.testing.assert_raises_regex(ValueError, "reference_dtype"):
+            parser.format_cross_scheme_binned_rows(pairs, parser.Config())
+        proc = subprocess.run([sys.executable, parser.__file__, str(root), "--no-xlsx"],
+                              capture_output=True, text=True, check=False)
+        assert proc.returncode != 0 and "reference_dtype" in proc.stderr
+        assert not (root / "results_all_schemes_merged.csv").exists()
+
+        # Start from matching tables and vary just one field in both decomposition tables.
+        _, std, quant = pairs[0]
+        case = std.case_order[0]
+        for key in ("x_sha256", "y_sha256", "writeback_format", "m", "bin_edges"):
+            altered = []
+            for ds in (std, quant):
+                fields = list(ds.merge_contexts[case])
+                fields[parser.MERGE_MATCH_FIELDS.index(key)] = "different"
+                altered.append(replace(ds, merge_contexts={case: tuple(fields)}))
+            with np.testing.assert_raises_regex(ValueError, key):
+                parser.format_cross_scheme_binned_rows([pairs[0], ("other", *altered)], parser.Config())
+        bins = dict(std.bins_by_case[case])
+        first = next(iter(bins))
+        bins[first] = replace(bins[first], n_bin=bins[first].n_bin + 1)
+        altered = [replace(ds, bins_by_case={case: bins}) for ds in (std, quant)]
+        with np.testing.assert_raises_regex(ValueError, "bin="):
+            parser.format_cross_scheme_binned_rows([pairs[0], ("other", *altered)], parser.Config())
+        legacy = parser._normalize_eval_fields({"reference_kind": "dequantized_fp32_matmul"}, 1)
+        assert legacy["reference_dtype"] == "fp32" and legacy["writeback_format"] == "none"
+    print("[PASS] test_issue1_reject_mixed_comparisons")
+
+
 class _FakeTensor:
     def __init__(self, arr: np.ndarray):
         self._arr = np.ascontiguousarray(arr)
@@ -422,7 +507,8 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
             with (mod_dir / "activation_grad.pt").open("wb") as f:
                 pickle.dump({"records": [{"phase": "backward", "consumer_role": "dgrad", "payload": _pack_bf16_payload(dact)}]}, f)
 
-            for ref_dt in ("fp64", "fp32"):
+            for ref_dt, wb in (("fp64", "none"), ("fp32", "none"), ("fp64", "bf16"),
+                               ("fp64", "fp32_then_bf16"), ("fp64", "fp32")):
                 out_sim = td_path / f"out_sim_{ref_dt}"
                 out_ra = td_path / f"out_ra_{ref_dt}"
                 sim_args = runner.parse_args([
@@ -436,6 +522,7 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
                     "--schemes", "a5_mxfp8,b200_mxfp8",
                     "--cases", "dA*A",
                     "--reference-dtype", ref_dt,
+                    "--writeback-format", wb,
                     "--no-save-per-run",
                 ])
                 ra_args = runner.parse_args([
@@ -447,6 +534,7 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
                     "--modules", "attn.wq_a",
                     "--schemes", "a5_mxfp8,b200_mxfp8",
                     "--reference-dtype", ref_dt,
+                    "--writeback-format", wb,
                 ])
                 runner.run_sim_mode(sim_args)
                 runner.run_rank_accum_mode(ra_args)
@@ -467,6 +555,8 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
                     s_r = sim_rows[key]
                     r_r = ra_rows[key]
                     assert s_r["reference_dtype"] == ref_dt == r_r["reference_dtype"]
+                    assert s_r["writeback_format"] == wb == r_r["writeback_format"]
+                    assert "total_block_evals" not in s_r and "total_block_evals" not in r_r
                     assert s_r["x_sha256"] == r_r["x_sha256"]
                     assert s_r["y_sha256"] == r_r["y_sha256"]
                     assert math.isclose(float(s_r["err_rmse"]), float(r_r["avg_rmse"]), rel_tol=1e-12, abs_tol=1e-30), (
@@ -485,6 +575,89 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
 # ============================================================
 # Issue #2 Tests (B200 MXFP8)
 # ============================================================
+
+
+def test_issue2_multirank_audit_and_diagnostics():
+    import mxfp8_dsv41_pt_runner as runner
+    from mxfp8_unified_experiments import B200_DIAG_COUNTS
+
+    samples = _make_issue1_samples()
+    batches = {}
+    for rank, sample, k in (("rank_0", "zero32", 128), ("rank_1", "dense", 33)):
+        x, y = samples[sample]
+        y = y[:k, :3].copy()
+        if rank == "rank_1":
+            y[32:] = 0.0
+        batches[rank] = runner._build_case_batch(y, np.zeros((3, 2)), x[:2, :k].T,
+                                                 cases=("dA*A",), meta_extra={})
+
+    def load(module_dir, *, rank, **kwargs):
+        return [("attn.wq_a", None, batches[rank])]
+
+    def read(path):
+        with path.open(encoding="utf-8-sig") as stream:
+            return [r for r in csv.DictReader(stream) if r["scope"] == "pure"
+                    and r.get("role", "candidate") == "candidate"]
+
+    with tempfile.TemporaryDirectory() as td, patch.object(runner, "load_module_batches", load):
+        root = Path(td)
+        for rank, layer in (("rank_0", "layer_00"), ("rank_1", "layer_00"), ("rank_1", "layer_02")):
+            (root / "step_0001" / rank / layer / "attn.wq_a").mkdir(parents=True)
+        args = runner.parse_args([
+            "--bf16-root", td, "--output-root", td, "--steps", "all", "--layers", "all",
+            "--modules", "attn.wq_a", "--cases", "dA*A", "--schemes", "a5_mxfp8,b200_mxfp8",
+            "--a5-zero-in-intra", "false", "--a5-zero-in-group", "false", "--a5-c-base-exp-offset", "-3",
+            "--b200-zero-in-align", "true", "--b200-fp32-rounding", "rz", "--b200-zero-diagnostics",
+            "--no-save-per-run", "--writeback-format", "bf16",
+        ])
+        singles = []
+        for rank in batches:
+            args.rank = rank
+            runner.run_sim_mode(args)
+            global_rows = read(root / "dsv41_steps_unbiasedness_summary.csv")
+            binned = read(root / "dsv41_steps_unbiasedness_binned.csv")
+            for row in global_rows + binned:
+                assert row["writeback_format"] == "bf16"
+                assert len(row["x_sha256"]) == len(row["y_sha256"]) == 64
+                if row["scheme"] == "a5_mxfp8":
+                    assert row["zero_participates_in_intra_alignment"] == "False"
+                    assert row["zero_participates_in_group_alignment"] == "False"
+                    assert row["c_base_exp_offset"] == "-3"
+                else:
+                    assert row["fp32_rounding"] == "rz" and row["zero_participates_in_alignment"] == "True"
+            singles.append(next(r for r in global_rows if r["scheme"] == "b200_mxfp8"))
+        with zipfile.ZipFile(root / "dsv41_steps_unbiasedness_report.xlsx") as zf:
+            for i in range(1, 5):
+                sheet = zf.read(f"xl/worksheets/sheet{i}.xml").decode()
+                assert "C基准指数偏移" in sheet and "rz" in sheet and singles[-1]["x_sha256"] in sheet
+                if i <= 2:
+                    assert "zero_prod_raised_common_e_count" in sheet
+
+        runner.run_rank_accum_mode(args)
+        rows = read(root / "dsv41_rank_accum_unbiasedness.csv")
+        first, total, extra = [r for r in rows if r["scheme"] == "b200_mxfp8"]
+        assert extra["layer"] == "layer_02" and json.loads(extra["ranks_accum"]) == ["rank_1"]
+        assert json.loads(first["ranks_accum"]) == ["rank_0"]
+        assert json.loads(total["ranks_accum"]) == ["rank_0", "rank_1"]
+        for key in ("x_sha256", "y_sha256"):
+            assert first[key] == singles[0][key]
+            assert total["rank_" + key] == singles[1][key]
+            assert len(total[key]) == 64 and total[key] not in (singles[0][key], singles[1][key])
+        # Four blocks per row + two (one padded), with one zero block on each side.
+        for side in ("left", "right"):
+            assert math.isclose(float(total[side + "_zero_block_pct"]), 100 / 6)
+        assert total["fp32_rounding"] == "rz" and total["writeback_format"] == "bf16"
+        assert all(r["c_base_exp_offset"] == "-3" for r in rows if r["scheme"] == "a5_mxfp8")
+        for key in B200_DIAG_COUNTS:
+            assert int(total[key]) == sum(int(row[key]) for row in singles)
+        prefix = "zero_prod_raised_common_e_"
+        assert int(total[prefix + "count"]) > 0
+        assert float(total[prefix + "mean_delta"]) == int(total[prefix + "sum_delta"]) / int(total[prefix + "count"])
+        assert int(total[prefix + "max_delta"]) == max(int(row[prefix + "max_delta"]) for row in singles)
+        args.layers = "layer_99"
+        with np.testing.assert_raises_regex(RuntimeError, "rank_accum"):
+            runner.run_rank_accum_mode(args)
+    print("[PASS] test_issue2_multirank_audit_and_diagnostics")
 
 
 def test_issue2_zero_block_scale_modes_and_0x00_semantics():
@@ -671,8 +844,12 @@ def test_issue3_direct_call_default_parity_all_schemes():
         c_disp = default_arch_config(scheme)
         c_exp = build_config(scheme).architecture
         assert c_fac.include_zero_in_c_alignment is False, f"{scheme} default must have include_zero_in_c_alignment=False"
-        assert c_fac == c_disp
+        assert c_fac == c_disp == ArchConfig(scheme=scheme)
         assert c_fac.include_zero_in_c_alignment == c_exp.include_zero_in_c_alignment
+
+    assert ExperimentConfig().architecture == default_h100_config()
+    assert ArchConfig(scheme="b200_mxfp8", align_frac_bits=None).align_frac_bits is None
+    assert ArchConfig(scheme="b200_mxfp8", align_frac_bits=13).align_frac_bits == 13
 
     # A5 direct call vs experiment config on X[0,0]=Y[0,0]=2^-12 (was 0 vs 2^-24!)
     x = np.zeros((1, 32), dtype=np.float32)
@@ -687,6 +864,9 @@ def test_issue3_direct_call_default_parity_all_schemes():
     assert _u32(direct_a5_py[0, 0]) == 0x33800000
     assert _u32(exp_a5[0, 0]) == 0x33800000
     assert _u32(tr_a5["output_fp32"]) == 0x33800000
+    a5 = ArchConfig(scheme="a5_mxfp8", scale_format="e8m0")
+    assert simulate_a5_matmul(a, sa, b, sb, a5).item() == 2.0 ** -24
+    assert simulate_a5_matmul(a, sa, b, sb, replace(a5, include_zero_in_c_alignment=True)).item() == 0.0
 
     # B200 direct call vs experiment config
     direct_b200 = simulate_b200_matmul(a, sa, b, sb)
@@ -908,10 +1088,13 @@ def main():
     verify_c_kernel_bit_exact()
 
     test_issue1_unbiasedness_5way_and_writeback()
+    test_issue1_direct_bf16_writeback()
     test_issue1_fp64_reference_and_same_rounding_baseline()
     test_issue1_end_to_end_experiment_and_results_parser()
+    test_issue1_reject_mixed_comparisons()
     test_issue1_single_rank_sim_vs_rank_accum_parity()
 
+    test_issue2_multirank_audit_and_diagnostics()
     test_issue2_zero_block_scale_modes_and_0x00_semantics()
     test_issue2_b200_minimal_repros_3way_and_diagnostics()
 

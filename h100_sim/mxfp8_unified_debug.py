@@ -733,6 +733,7 @@ def diagnose_b200_zero_alignment(A_fp8, A_sc, B_fp8, B_sc, config=None, *, fp8_f
         "right_zero_block_pct": 100.0 * right_zero_cnt / right_total if right_total else 0.0,
         "total_block_evals": total_evals,
         "zero_prod_raised_common_e_count": raised_count,
+        "zero_prod_raised_common_e_sum_delta": raised_delta_sum,
         "zero_prod_raised_common_e_max_delta": raised_max_delta,
         "zero_prod_raised_common_e_mean_delta": (raised_delta_sum / raised_count) if raised_count else 0.0,
         "all_zero_prod_block_count": all_zero_prod_count,

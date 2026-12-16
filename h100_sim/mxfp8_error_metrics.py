@@ -47,7 +47,7 @@ BINNED_UNBIASEDNESS_METRICS = (
 )
 REFERENCE_DTYPES = ("fp64", "fp32")
 DEFAULT_REFERENCE_DTYPE = "fp64"
-WRITEBACK_FORMATS = ("none", "fp32", "bf16")
+WRITEBACK_FORMATS = ("none", "fp32", "bf16", "fp32_then_bf16")
 BIN_MODES = ("quantile", "rms_ratio")
 DEFAULT_BIN_MODE = "quantile"
 DEFAULT_QUANTILE_EDGES = (1.0, 5.0, 10.0, 25.0, 50.0, 90.0)
@@ -102,21 +102,33 @@ def compute_reference_matmul(X, Y, *, reference_dtype=DEFAULT_REFERENCE_DTYPE):
     return (np.asarray(X, dtype=np_dtype) @ np.asarray(Y, dtype=np_dtype)).astype(np_dtype, copy=False)
 
 
-def apply_writeback(values, writeback_format="none"):
-    """对参考或待测输出显式执行统一写回规则（none / fp32 / bf16），返回 float64 数组。"""
+def canonical_writeback_format(writeback_format):
     fmt = str(writeback_format).strip().lower()
     if fmt not in WRITEBACK_FORMATS:
         raise ValueError(f"writeback_format 必须为 {WRITEBACK_FORMATS}，实际为 {writeback_format!r}")
-    arr = np.asarray(values)
+    return fmt
+
+
+def apply_writeback(values, writeback_format="none"):
+    """按指定路径写回，再用 FP64 载入统计。bf16 直接从原值做一次 RNE。"""
+    fmt = canonical_writeback_format(writeback_format)
+    arr = np.asarray(values, dtype=np.float64)
     if fmt == "none":
-        return arr.astype(np.float64, copy=False)
-    f32 = arr.astype(np.float32, copy=False)
-    if fmt == "fp32":
-        return f32.astype(np.float64)
-    u = np.ascontiguousarray(f32).view(np.uint32)
-    round_bias = np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
-    bf16_bits = (u + round_bias) & np.uint32(0xFFFF0000)
-    return bf16_bits.view(np.float32).astype(np.float64)
+        return arr
+    with np.errstate(over="ignore", under="ignore"):
+        if fmt in ("fp32", "fp32_then_bf16"):
+            arr = arr.astype(np.float32).astype(np.float64)
+        if fmt in ("bf16", "fp32_then_bf16"):
+            # frexp(x) = m * 2**e，0.5 <= |m| < 1。按 BF16 的 8 位有效数字
+            # 缩放到整数网格后只舍入一次。非规格化区间固定使用 2**-133。
+            lsb = np.maximum(np.frexp(arr)[1] - 8, -133)
+            rounded = np.rint(np.ldexp(arr, -lsb))
+            arr = np.ldexp(rounded, lsb)
+            if np.any(np.abs(arr) >= 2.0 ** 128):
+                raise ValueError(f"{fmt} 写回超出 BF16 有限范围")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{fmt} 写回出现 NaN/Inf")
+    return np.asarray(arr, dtype=np.float64)
 
 
 def _format_pct_edge(value):
@@ -461,9 +473,7 @@ class MetricContext:
                  bin_reference_kind=None,
                  prebuilt_mag_bins=None):
         self.case = case
-        wb = str(writeback_format).strip().lower()
-        if wb not in WRITEBACK_FORMATS:
-            raise ValueError(f"writeback_format 必须为 {WRITEBACK_FORMATS}，实际为 {writeback_format!r}")
+        wb = canonical_writeback_format(writeback_format)
         self.writeback_format = wb
         ref_arr = np.asarray(reference, dtype=np.float64)
         if not ref_arr.size or not np.isfinite(ref_arr).all():
