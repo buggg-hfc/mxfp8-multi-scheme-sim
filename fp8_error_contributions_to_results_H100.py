@@ -166,6 +166,7 @@ RATIO_REF_VARIANTS = {
     "deepseek_v3_a5": ("deepseek_v3_fp8_fp32", "deepseek_v3_fp8"),
 }
 QUANT_BASELINE_LABEL = "仅量化(FP32累加)"
+QUANT_BASELINE_LABEL_FP64 = "仅量化(FP64累加)"
 EXACT_ALIGN_CANDIDATE_LABEL = "无对阶截位(待测)"
 # ----------------------------------------------------------------
 
@@ -197,6 +198,7 @@ MERGE_MATCH_FIELDS = (
     "dataset", "dataset_name",
     "scheme",
     "m", "n", "k", "m_padded", "n_padded", "k_padded", "seed",
+    "reference_dtype",
     "alignment_mode",
     "zero_participates_in_alignment",
     "include_zero_in_c_alignment",
@@ -205,11 +207,13 @@ MERGE_MATCH_FIELDS = (
     "bypass_c_when_partial_zero",
     "group_alignment",
     "c_rounding",
+    "c_base_exp_offset",
     "fp22_rounding",
     "fp32_rounding",
     "fp8_format",
     "scaling_mode",
     "scale_format",
+    "zero_block_scale_mode",
     "left_scale_granularity",
     "right_scale_granularity",
     "tile_k",
@@ -286,6 +290,7 @@ class CaseMeta:
     acc_share_label: str
     quant_share_label: str
     exact_baseline_label: str
+    quant_baseline_label: str = QUANT_BASELINE_LABEL
 
     def display_columns(self, chinese: bool) -> tuple[str, str, str]:
         if chinese:
@@ -517,6 +522,11 @@ def infer_case_meta(row: dict[str, str], case: str) -> CaseMeta:
     is_mxfp8 = "mxfp8" in scheme or "mxfp8" in scaling_mode or "MXFP8" in format_label_en.upper()
     quant_share_label = "MXFP8量化占比" if is_mxfp8 else "FP8量化占比"
 
+    ref_dtype = clean(row.get("reference_dtype")).casefold()
+    ref_kind = clean(row.get("reference_kind")).casefold()
+    is_fp64_ref = ref_dtype == "fp64" or ("fp64" in ref_kind)
+    quant_baseline_label = QUANT_BASELINE_LABEL_FP64 if is_fp64_ref else QUANT_BASELINE_LABEL
+
     return CaseMeta(
         scheme=scheme,
         variant_key=variant_key,
@@ -530,6 +540,7 @@ def infer_case_meta(row: dict[str, str], case: str) -> CaseMeta:
         acc_share_label=acc_share_label,
         quant_share_label=quant_share_label,
         exact_baseline_label=exact_baseline_label,
+        quant_baseline_label=quant_baseline_label,
     )
 
 
@@ -1210,7 +1221,7 @@ def format_single_rows(dataset: ParsedDataset, cfg: Config) -> tuple[list[list[s
         if cfg.add_baseline_row:
             if dataset.mode == "quant" and cfg.add_quant_only_baseline_row:
                 output.append([
-                    *lead_prefix, QUANT_BASELINE_LABEL,
+                    *lead_prefix, meta.quant_baseline_label,
                     *format_baseline_block(
                         _baseline_metric_map(dataset.quant_baselines, case),
                         share_count,
@@ -1374,7 +1385,7 @@ def _append_merged_case_rows(
     if cfg.add_baseline_row:
         if cfg.add_quant_only_baseline_row:
             output.append([
-                *lead_prefix, QUANT_BASELINE_LABEL,
+                *lead_prefix, quant_ds.case_meta[case].quant_baseline_label,
                 *std_blank_block,
                 *format_baseline_block(
                     _baseline_metric_map(quant_ds.quant_baselines, case),
@@ -1967,13 +1978,18 @@ def _validate_binned_merge_pair(std_ds: ParsedBinnedDataset, quant_ds: ParsedBin
                     f"{q_info.bin_mode}:{q_info.bin_label}）"
                 )
             if (
-                s_info.bin_reference_kind == "unquantized_input_fp32_matmul"
-                and q_info.bin_reference_kind == "unquantized_input_fp32_matmul"
-                and not _bin_info_matches(s_info, q_info)
+                s_info.bin_reference_kind.startswith("unquantized_input_")
+                and q_info.bin_reference_kind.startswith("unquantized_input_")
             ):
-                raise ValueError(
-                    f"无法合并分段表 {case}/bin={b}：纯计算与端到端均标明按 |R0| 分段，但区间或元素数不一致"
-                )
+                if s_info.bin_reference_kind != q_info.bin_reference_kind:
+                    raise ValueError(
+                        f"无法合并分段表 {case}/bin={b}：纯计算与端到端的 bin_reference_kind 不一致"
+                        f"（{s_info.bin_reference_kind} vs {q_info.bin_reference_kind}）"
+                    )
+                if not _bin_info_matches(s_info, q_info):
+                    raise ValueError(
+                        f"无法合并分段表 {case}/bin={b}：纯计算与端到端均标明按 |R0| 分段，但区间或元素数不一致"
+                    )
             if set(std_ds.groups[case][b]) != set(quant_ds.groups[case][b]):
                 raise ValueError(f"无法合并分段表 {case}/bin={b}：两份表的位宽集合不一致")
 
@@ -2264,7 +2280,7 @@ def _append_binned_case_bin_rows(
     if cfg.add_baseline_row:
         if cfg.add_quant_only_baseline_row:
             output.append([
-                *lead_prefix, QUANT_BASELINE_LABEL,
+                *lead_prefix, quant_ds.case_meta[case].quant_baseline_label,
                 *info_cells,
                 *pure_blank_block,
                 *_format_binned_baseline_block(

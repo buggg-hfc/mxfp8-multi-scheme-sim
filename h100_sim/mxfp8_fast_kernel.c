@@ -589,14 +589,19 @@ static inline void a5_group_step1(
     int unit_exp_2x,
     i128_t *out_M,
     int *out_lsb,
-    int *out_emax
+    int *out_emax,
+    int *out_has_nz
 ) {
     int16_t p7_signed[16];
     int16_t exps[16];
     int e_max = ZERO_EXP;
+    int has_nz = 0;
     for (int k = 0; k < 16; ++k) {
         int p6 = (int)am[k] * (int)bm[k];
         int mag = (p6 < 0) ? -p6 : p6;
+        if (mag != 0) {
+            has_nz = 1;
+        }
         int e = (int)ae[k] + (int)be[k] + scale_e;
         int high = (mag >= 128) ? 1 : 0;
         int p7 = high ? mag : (mag << 1);
@@ -613,6 +618,7 @@ static inline void a5_group_step1(
         e_max = 0;
     }
     *out_emax = e_max;
+    *out_has_nz = has_nz;
 
     if (intra_f < 0) {
         i128_t exact_m = (i128_t)0;
@@ -648,6 +654,7 @@ static inline uint32_t a5_block32_step(
     int c_align_f,
     int group_align_norm,
     int c_rounding,
+    int c_base_offset,
     int zero_intra,
     int zero_group,
     int bypass_c_zero,
@@ -667,14 +674,16 @@ static inline uint32_t a5_block32_step(
         return add_exact_c_i128(partial, scale_e + unit_exp_2x, bits, 1, 0, ov, fb);
     }
 
-    if (intra_f >= 0 && inter_f >= 0 && c_align_f >= 0 && c_rounding == 0) {
+    if (intra_f >= 0 && inter_f >= 0 && c_align_f >= 0 && c_rounding == 0 && c_base_offset == 0) {
         /* Native 64-bit fast path for standard bounded A5 (e.g. I18_G23_C23) */
         int64_t m0 = 0, m1 = 0;
         int e0 = ZERO_EXP, e1 = ZERO_EXP;
+        int nz0 = 0, nz1 = 0;
         int16_t p7s[16], exps[16];
         for (int k = 0; k < 16; ++k) {
             int p6 = (int)am[k] * (int)bm[k];
             int mag = (p6 < 0) ? -p6 : p6;
+            if (mag != 0) nz0 = 1;
             int e = (int)ae[k] + (int)be[k] + scale_e;
             int high = (mag >= 128) ? 1 : 0;
             int p7 = high ? mag : (mag << 1);
@@ -690,6 +699,7 @@ static inline uint32_t a5_block32_step(
         for (int k = 0; k < 16; ++k) {
             int p6 = (int)am[16 + k] * (int)bm[16 + k];
             int mag = (p6 < 0) ? -p6 : p6;
+            if (mag != 0) nz1 = 1;
             int e = (int)ae[16 + k] + (int)be[16 + k] + scale_e;
             int high = (mag >= 128) ? 1 : 0;
             int p7 = high ? mag : (mag << 1);
@@ -710,9 +720,11 @@ static inline uint32_t a5_block32_step(
             if (m0 != 0) base0 = lsb0 + bit_length_u64((m0 < 0) ? (uint64_t)(-m0) : (uint64_t)m0) - 1 - 4;
             if (m1 != 0) base1 = lsb1 + bit_length_u64((m1 < 0) ? (uint64_t)(-m1) : (uint64_t)m1) - 1 - 4;
         }
+        int has_exp0 = nz0 || zero_intra;
+        int has_exp1 = nz1 || zero_intra;
         int E_max = ZERO_EXP;
-        if ((zero_group || m0 != 0) && base0 > E_max) E_max = base0;
-        if ((zero_group || m1 != 0) && base1 > E_max) E_max = base1;
+        if ((m0 != 0 || (zero_group && has_exp0)) && base0 > E_max) E_max = base0;
+        if ((m1 != 0 || (zero_group && has_exp1)) && base1 > E_max) E_max = base1;
         if (E_max == ZERO_EXP) E_max = 0;
 
         int target_lsb = E_max - inter_f;
@@ -747,19 +759,19 @@ static inline uint32_t a5_block32_step(
         return 0U;
     }
 
-    /* General A5 path (handles exact stages / align_then_rne / single_rne) */
+    /* General A5 path (handles exact stages / align_then_rne / single_rne / custom c_base_offset) */
     /* Step 1: two 16-element groups */
     i128_t M0, M1;
-    int lsb0, lsb1, e0, e1;
+    int lsb0, lsb1, e0, e1, nz0, nz1;
     a5_group_step1(
         am, ae, bm, be,
         need_units ? au : NULL, need_units ? bu : NULL,
-        scale_e, intra_f, zero_intra, unit_exp_2x, &M0, &lsb0, &e0
+        scale_e, intra_f, zero_intra, unit_exp_2x, &M0, &lsb0, &e0, &nz0
     );
     a5_group_step1(
         am + 16, ae + 16, bm + 16, be + 16,
         need_units ? (au + 16) : NULL, need_units ? (bu + 16) : NULL,
-        scale_e, intra_f, zero_intra, unit_exp_2x, &M1, &lsb1, &e1
+        scale_e, intra_f, zero_intra, unit_exp_2x, &M1, &lsb1, &e1, &nz1
     );
 
     /* Step 2: combine two groups */
@@ -773,13 +785,15 @@ static inline uint32_t a5_block32_step(
             base1 = lsb1 + bit_length_u128(abs_i128(M1)) - 1 - 4;
         }
     }
+    int has_exp0 = nz0 || zero_intra;
+    int has_exp1 = nz1 || zero_intra;
     int E_max = ZERO_EXP;
-    if (zero_group || M0 != (i128_t)0) {
+    if (M0 != (i128_t)0 || (zero_group && has_exp0)) {
         if (base0 > E_max) {
             E_max = base0;
         }
     }
-    if (zero_group || M1 != (i128_t)0) {
+    if (M1 != (i128_t)0 || (zero_group && has_exp1)) {
         if (base1 > E_max) {
             E_max = base1;
         }
@@ -859,7 +873,7 @@ static inline uint32_t a5_block32_step(
     decode_c_fp32(bits, &c_m, &c_lsb, &c_E);
     int c_base = 0;
     if (c_m != 0) {
-        c_base = (c_rounding == 1) ? (c_E - 5) : c_E;
+        c_base = c_E + c_base_offset;
     }
     int common_E = ZERO_EXP;
     if (partial_M != (i128_t)0) {
@@ -910,6 +924,7 @@ int sim_a5_c(
     int c_align_f,
     int group_align_norm,
     int c_rounding,
+    int c_base_offset,
     int zero_intra,
     int zero_group,
     int bypass_c_zero,
@@ -952,7 +967,7 @@ int sim_a5_c(
                 am_row + off, ae_row + off, bm_row + off, be_row + off,
                 need_units ? (au_row + off) : NULL, need_units ? (bu_row + off) : NULL,
                 scale_e, bits, all_exact, need_units,
-                intra_f, inter_f, c_align_f, group_align_norm, c_rounding,
+                intra_f, inter_f, c_align_f, group_align_norm, c_rounding, c_base_offset,
                 zero_intra, zero_group, bypass_c_zero, zero_in_c, unit_exp_2x,
                 &ov, &fb
             );
@@ -996,6 +1011,7 @@ int sim_deepseek_v3_a5_c(
     int c_align_f,
     int group_align_norm,
     int c_rounding,
+    int c_base_offset,
     int zero_intra,
     int zero_group,
     int bypass_c_zero,
@@ -1041,7 +1057,7 @@ int sim_deepseek_v3_a5_c(
                     am_row + off, ae_row + off, bm_row + off, be_row + off,
                     need_units ? (au_row + off) : NULL, need_units ? (bu_row + off) : NULL,
                     0, c_tile_bits, all_exact, need_units,
-                    intra_f, inter_f, c_align_f, group_align_norm, c_rounding,
+                    intra_f, inter_f, c_align_f, group_align_norm, c_rounding, c_base_offset,
                     zero_intra, zero_group, bypass_c_zero, zero_in_c, unit_exp_2x,
                     &ov, &fb
                 );

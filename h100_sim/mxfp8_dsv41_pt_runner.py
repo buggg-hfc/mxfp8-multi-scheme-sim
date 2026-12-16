@@ -40,9 +40,11 @@ from mxfp8_error_metrics import (
     BINNED_UNBIASEDNESS_METRICS,
     DEFAULT_BIN_MODE,
     DEFAULT_QUANTILE_EDGES,
+    DEFAULT_REFERENCE_DTYPE,
     DEFAULT_RMS_RATIO_EDGES,
     UNBIASEDNESS_METRICS,
     MetricContext,
+    canonical_reference_dtype,
     compute_unbiasedness_stats,
 )
 from mxfp8_inputs import array_hash
@@ -53,7 +55,12 @@ from mxfp8_unified_arch_test import (
     build_scheme_configs,
     write_scheme_comparison,
 )
-from mxfp8_unified_experiments import _prepare_case_operands, _simulate_for_scheme, run_experiment
+from mxfp8_unified_experiments import (
+    _prepare_case_operands,
+    _simulate_for_scheme,
+    compute_reference_pair,
+    run_experiment,
+)
 
 # ============================================================
 # 默认路径与实验配置（也可通过命令行参数覆盖）
@@ -513,11 +520,15 @@ SIM_GLOBAL_COLS = [
     ("expert", "专家ID"),
     ("case", "计算用例"),
     ("scheme", "方案"),
+    ("reference_dtype", "参考精度"),
+    ("zero_block_scale_mode", "全零块编码"),
     ("width_label", "对阶位宽"),
     ("role", "角色"),
     ("M", "M"),
     ("N", "N"),
     ("K", "K"),
+    ("left_zero_block_pct", "左全零块(%)"),
+    ("right_zero_block_pct", "右全零块(%)"),
     ("err_mean", "MAE"),
     ("rel_mean", "MERE"),
     ("err_rmse", "RMSE"),
@@ -534,7 +545,12 @@ SIM_GLOBAL_COLS = [
     ("signed_bias_crit_steps", "向零偏置主导步数"),
     ("scale_bias", "投影比例偏差 β_scale(α-1)"),
     ("signed_rel_bias", "对齐相对偏置"),
-    ("sign_flip_pct", "符号翻转率(%)"),
+    ("sign_flip_pct", "严格异号率(%)"),
+    ("zeroed_pct", "置零率(%)"),
+    ("same_sign_amplified_pct", "同号放大率(%)"),
+    ("same_sign_shrunk_pct", "同号缩小率(%)"),
+    ("same_sign_equal_pct", "同号相等率(%)"),
+    ("n_ref_zero_nonzero_out", "R=0且Y≠0数"),
     ("cosine_angle_deg", "全局夹角误差(°)"),
 ]
 
@@ -545,6 +561,7 @@ SIM_BINNED_COLS = [
     ("expert", "专家ID"),
     ("case", "计算用例"),
     ("scheme", "方案"),
+    ("reference_dtype", "参考精度"),
     ("width_label", "对阶位宽"),
     ("role", "角色"),
     ("bin_index", "分段序号"),
@@ -563,13 +580,52 @@ SIM_BINNED_COLS = [
     ("signed_bias_rmse_ratio", "段内向零偏置/RMSE"),
     ("signed_rel_bias", "段内对齐相对偏置"),
     ("scale_bias", "段内比例偏差 β_scale"),
-    ("sign_flip_pct", "段内符号翻转率(%)"),
+    ("sign_flip_pct", "段内严格异号率(%)"),
+    ("zeroed_pct", "段内置零率(%)"),
+    ("same_sign_amplified_pct", "段内同号放大率(%)"),
+    ("same_sign_shrunk_pct", "段内同号缩小率(%)"),
+    ("same_sign_equal_pct", "段内同号相等率(%)"),
+    ("n_ref_zero_nonzero_out", "段内R=0且Y≠0数"),
 ]
 
 
 def _step_to_int(step_name: str) -> int:
     m = re.search(r"(\d+)", step_name)
     return int(m.group(1)) if m else -1
+
+
+def _parse_optional_bool(val: str | None) -> bool | None:
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    raise ValueError(f"布尔参数无效：{val!r}")
+
+
+def _apply_cli_arch_overrides(scheme_configs: dict, args) -> dict:
+    """将 CLI 消融开关统一应用到 sim 与 rank_accum 的方案配置中。"""
+    b200_zalign = _parse_optional_bool(getattr(args, "b200_zero_in_align", None))
+    b200_rnd = getattr(args, "b200_fp32_rounding", None)
+    a5_zintra = _parse_optional_bool(getattr(args, "a5_zero_in_intra", None))
+    a5_zgroup = _parse_optional_bool(getattr(args, "a5_zero_in_group", None))
+    out = {}
+    for key, cfg in scheme_configs.items():
+        arch = cfg.architecture
+        if arch.scheme == "b200_mxfp8":
+            if b200_zalign is not None:
+                arch = replace(arch, zero_participates_in_alignment=b200_zalign)
+            if b200_rnd is not None:
+                arch = replace(arch, fp32_rounding=b200_rnd)
+        elif arch.scheme in ("a5_mxfp8", "deepseek_v3_a5"):
+            if a5_zintra is not None:
+                arch = replace(arch, zero_participates_in_intra_alignment=a5_zintra)
+            if a5_zgroup is not None:
+                arch = replace(arch, zero_participates_in_group_alignment=a5_zgroup)
+        out[key] = replace(cfg, architecture=arch)
+    return out
 
 
 def _write_sim_reports(output_root: Path, all_global: list[dict], all_binned: list[dict]) -> None:
@@ -611,6 +667,8 @@ def run_sim_mode(args) -> None:
     bf16_root = Path(args.bf16_root).expanduser().resolve()
     output_root = Path(args.output_root).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
+    ref_dtype = canonical_reference_dtype(getattr(args, "reference_dtype", DEFAULT_REFERENCE_DTYPE))
+    zmode = getattr(args, "zero_block_scale_mode", "legacy_0x7f")
 
     avail_steps = _discover_dirs(bf16_root, "step_")
     steps = avail_steps if args.steps == "all" else tuple(s.strip() for s in args.steps.split(",") if s.strip())
@@ -625,7 +683,9 @@ def run_sim_mode(args) -> None:
     selected_experts = None if args.experts == "all" else tuple(int(x.strip()) for x in args.experts.split(",") if x.strip())
     cases = tuple(x.strip() for x in args.cases.split(",") if x.strip())
 
-    all_scheme_cfgs = build_scheme_configs(file_inputs=True)
+    all_scheme_cfgs = build_scheme_configs(
+        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode
+    )
     if args.schemes == "all":
         scheme_configs = all_scheme_cfgs
     else:
@@ -633,12 +693,13 @@ def run_sim_mode(args) -> None:
         scheme_configs = {k: v for k, v in all_scheme_cfgs.items() if k in wanted or v.architecture.scheme in wanted}
         if not scheme_configs:
             raise ValueError(f"未匹配到方案 {wanted}，可选：{list(all_scheme_cfgs)}")
+    scheme_configs = _apply_cli_arch_overrides(scheme_configs, args)
 
     print(
         f"[DSV4.1 多步无偏性仿真] bf16_root={bf16_root}\n"
         f"  steps={steps} | rank={rank} | layers={layers}\n"
         f"  modules={modules} | experts={'all' if selected_experts is None else selected_experts}\n"
-        f"  schemes={list(scheme_configs)} | cases={cases}",
+        f"  schemes={list(scheme_configs)} | cases={cases} | ref={ref_dtype} | zero_blk={zmode}",
         flush=True,
     )
 
@@ -672,6 +733,7 @@ def run_sim_mode(args) -> None:
                 for tag, expert_id, input_batch in batches:
                     workload_dir = output_root / step / rank / layer / safe_key(tag)
                     dataset_results = {}
+                    case_hashes = input_batch.metadata.get("cases") or {}
                     print(f"\n=== [{step} | {layer} | {tag}] ===", flush=True)
                     for scheme_key, cfg in scheme_configs.items():
                         scheme_cfg = replace(
@@ -696,7 +758,13 @@ def run_sim_mode(args) -> None:
                                 "workload_id": f"{step}/{layer}/{tag}",
                             }
                             for r in res["unbiasedness"]:
-                                all_global_rows.append({**prefix_meta, **r})
+                                c_meta = case_hashes.get(r.get("case"), {})
+                                all_global_rows.append({
+                                    **prefix_meta,
+                                    "x_sha256": (c_meta.get("X") or {}).get("hash"),
+                                    "y_sha256": (c_meta.get("Y") or {}).get("hash"),
+                                    **r,
+                                })
                             for r in res["unbiasedness_binned"]:
                                 all_binned_rows.append({**prefix_meta, **r})
                         except Exception:
@@ -745,7 +813,12 @@ TRAJ_GLOBAL_COLS = [
     ("signed_bias_t_stat", "向零偏置 t值"),
     ("scale_bias", "投影比例偏差 β_scale(α-1)"),
     ("signed_rel_bias", "对齐相对偏置"),
-    ("sign_flip_pct", "符号翻转率(%)"),
+    ("sign_flip_pct", "严格异号率(%)"),
+    ("zeroed_pct", "置零率(%)"),
+    ("same_sign_amplified_pct", "同号放大率(%)"),
+    ("same_sign_shrunk_pct", "同号缩小率(%)"),
+    ("same_sign_equal_pct", "同号相等率(%)"),
+    ("n_ref_zero_nonzero_out", "R=0且Y≠0数"),
     ("cosine_angle_deg", "全局夹角误差(°)"),
     ("dist_mean_diff", "分布均值差 E[MX]-E[BF]"),
     ("dist_abs_mean_rel_diff", "幅值均值相对差"),
@@ -855,6 +928,7 @@ def run_real_traj_mode(args) -> None:
                         ctx = MetricContext(
                             bf_np,
                             case=f"{step}/{layer}/{module}/{tname}",
+                            reference_kind="bf16_trajectory_tensor",
                             bin_mode=DEFAULT_BIN_MODE,
                             bin_quantile_edges=DEFAULT_QUANTILE_EDGES,
                             bin_rms_ratio_edges=DEFAULT_RMS_RATIO_EDGES,
@@ -906,7 +980,10 @@ def run_real_traj_mode(args) -> None:
         ("err_mean", "段内MAE"), ("rel_mean", "段内MERE"),
         ("bias_mean", "段内 E[Δ]"), ("bias_rmse_ratio", "段内 E[Δ]/RMSE"),
         ("signed_bias_mean", "段内向零偏置"), ("signed_rel_bias", "段内对齐相对偏置"),
-        ("scale_bias", "段内比例偏差 β_scale"), ("sign_flip_pct", "段内符号翻转率(%)"),
+        ("scale_bias", "段内比例偏差 β_scale"), ("sign_flip_pct", "段内严格异号率(%)"),
+        ("zeroed_pct", "段内置零率(%)"), ("same_sign_amplified_pct", "段内同号放大率(%)"),
+        ("same_sign_shrunk_pct", "段内同号缩小率(%)"), ("same_sign_equal_pct", "段内同号相等率(%)"),
+        ("n_ref_zero_nonzero_out", "段内R=0且Y≠0数"),
     ]
     write_simple_xlsx(
         output_root / "dsv41_real_traj_unbiasedness_report.xlsx",
@@ -930,6 +1007,8 @@ def run_rank_accum_mode(args) -> None:
     bf16_root = Path(args.bf16_root).expanduser().resolve()
     output_root = Path(args.output_root).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
+    ref_dtype = canonical_reference_dtype(getattr(args, "reference_dtype", DEFAULT_REFERENCE_DTYPE))
+    zmode = getattr(args, "zero_block_scale_mode", "legacy_0x7f")
 
     avail_steps = _discover_dirs(bf16_root, "step_")
     steps = avail_steps if args.steps == "all" else tuple(s.strip() for s in args.steps.split(",") if s.strip())
@@ -937,12 +1016,17 @@ def run_rank_accum_mode(args) -> None:
     modules = tuple(x.strip() for x in args.modules.split(",") if x.strip())
     selected_experts = None if args.experts == "all" else tuple(int(x.strip()) for x in args.experts.split(",") if x.strip())
 
-    all_scheme_cfgs = build_scheme_configs(file_inputs=True)
+    all_scheme_cfgs = build_scheme_configs(
+        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode
+    )
     if args.schemes == "all":
         scheme_configs = all_scheme_cfgs
     else:
         wanted = [s.strip() for s in args.schemes.split(",") if s.strip()]
         scheme_configs = {k: v for k, v in all_scheme_cfgs.items() if k in wanted or v.architecture.scheme in wanted}
+        if not scheme_configs:
+            raise ValueError(f"未匹配到方案 {wanted}，可选：{list(all_scheme_cfgs)}")
+    scheme_configs = _apply_cli_arch_overrides(scheme_configs, args)
 
     first_cfg = next(iter(scheme_configs.values()))
     set_accel_options(enabled=first_cfg.use_c_accel, num_threads=first_cfg.cpu_threads)
@@ -950,9 +1034,11 @@ def run_rank_accum_mode(args) -> None:
     rows = []
     for step in steps:
         ranks = _discover_dirs(bf16_root / step, "rank_")
-        if len(ranks) < 2:
-            print(f"[提示] {step} 下仅有 {ranks}，跳过多 rank 累加检验", flush=True)
+        if not ranks:
+            print(f"[提示] {step} 下未发现 rank_* 目录，跳过", flush=True)
             continue
+        if len(ranks) == 1:
+            print(f"[提示] {step} 下仅有单 rank {ranks}，将仅输出 1-rank 基准行（与 sim 模式同口径）", flush=True)
         for layer in layers:
             for module in modules:
                 # 流式状态：(tag, scheme_key, scope) -> {"sum_out": fp64, "sum_ref": fp64, "rmse1": float}
@@ -972,16 +1058,24 @@ def run_rank_accum_mode(args) -> None:
                     )
                     for tag, expert_id, batch in batches:
                         _, X, Y = batch.pairs(("dA*A",))[0]
-                        R0 = (np.asarray(X, dtype=np.float32) @ np.asarray(Y, dtype=np.float32)).astype(np.float64)
+                        c_meta = (batch.metadata.get("cases") or {}).get("dA*A", {})
+                        x_hash = (c_meta.get("X") or {}).get("hash")
+                        y_hash = (c_meta.get("Y") or {}).get("hash")
                         for scheme_key, cfg in scheme_configs.items():
                             arch = cfg.architecture
                             fp8_fmt = cfg.case_fp8_formats["dA*A"]
-                            prepared = _prepare_case_operands("dA*A", X, Y, arch, fp8_fmt)
-                            R_pure = (prepared["X_dq"] @ prepared["Y_dq"]).astype(np.float64)
+                            prepared = _prepare_case_operands(
+                                "dA*A", X, Y, arch, fp8_fmt, reference_dtype=ref_dtype
+                            )
+                            R_pure, R0 = compute_reference_pair(prepared, X, Y, reference_dtype=ref_dtype)
+                            R_pure64 = R_pure.astype(np.float64, copy=False)
+                            R0_64 = R0.astype(np.float64, copy=False)
+                            prepared.pop("X_dq", None)
+                            prepared.pop("Y_dq", None)
                             out_val, _ = _simulate_for_scheme(prepared, arch, fp8_fmt)
                             out64 = out_val.astype(np.float64)
 
-                            for scope, ref64 in (("pure", R_pure), ("e2e", R0)):
+                            for scope, ref64 in (("pure", R_pure64), ("e2e", R0_64)):
                                 st_key = (tag, scheme_key, scope)
                                 if st_key not in acc_state:
                                     acc_state[st_key] = {
@@ -1011,6 +1105,12 @@ def run_rank_accum_mode(args) -> None:
                                     "expert": "" if expert_id is None else expert_id,
                                     "scheme": scheme_key,
                                     "scope": scope,
+                                    "reference_dtype": ref_dtype,
+                                    "zero_block_scale_mode": arch.zero_block_scale_mode,
+                                    "left_zero_block_pct": prepared.get("left_zero_block_pct"),
+                                    "right_zero_block_pct": prepared.get("right_zero_block_pct"),
+                                    "x_sha256": x_hash,
+                                    "y_sha256": y_hash,
                                     "n_ranks_accum": k_cnt,
                                     "rank_added": rank,
                                     "avg_rmse": rmse,
@@ -1025,7 +1125,7 @@ def run_rank_accum_mode(args) -> None:
     print(f"多 Rank 流式累加结果已保存至 {output_root / 'dsv41_rank_accum_unbiasedness.csv'}", flush=True)
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description="DeepSeek-V4.1 多步 .pt 仿真与无偏性分析")
     p.add_argument("--mode", choices=("sim", "real_traj", "rank_accum"), default="sim",
                    help="运行模式：sim(五方案跨步仿真) / real_traj(真机mxfp8 vs bf16对比) / rank_accum(多rank流式累加)")
@@ -1039,8 +1139,20 @@ def parse_args():
     p.add_argument("--experts", default=",".join(str(x) for x in DEFAULT_EXPERTS), help="MoE 专家索引（逗号分隔或 all，默认 0）")
     p.add_argument("--cases", default=",".join(DEFAULT_CASES), help="计算用例（默认 A*W,W*dA,dA*A）")
     p.add_argument("--schemes", default="all", help="方案列表（逗号分隔或 all，例如 a5_mxfp8,b200_mxfp8）")
+    p.add_argument("--reference-dtype", choices=("fp64", "fp32"), default=DEFAULT_REFERENCE_DTYPE,
+                   help="参考矩阵乘与反量化精度：fp64（默认高精度参考）或 fp32（旧复现口径）")
+    p.add_argument("--zero-block-scale-mode", choices=("legacy_0x7f", "nvidia_0x00"), default="legacy_0x7f",
+                   help="MXFP8 全零块 E8M0 scale 编码：legacy_0x7f（默认 0x7F）或 nvidia_0x00（按 amax=0 编为 0x00）")
+    p.add_argument("--b200-zero-in-align", choices=("true", "false"), default=None,
+                   help="覆盖 B200 零乘积是否参与选阶（不填则沿用默认配置）")
+    p.add_argument("--b200-fp32-rounding", choices=("rne", "rz"), default=None,
+                   help="覆盖 B200 每块 FP32 舍入模式（不填则沿用默认 rne）")
+    p.add_argument("--a5-zero-in-intra", choices=("true", "false"), default=None,
+                   help="覆盖 A5 组内零乘积是否参与选阶（不填则沿用默认配置）")
+    p.add_argument("--a5-zero-in-group", choices=("true", "false"), default=None,
+                   help="覆盖 A5 组间零和组是否参与选阶（不填则沿用默认配置）")
     p.add_argument("--no-save-per-run", action="store_true", help="不保存单次子目录产物，只写跨步总表（极致省盘）")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def main():

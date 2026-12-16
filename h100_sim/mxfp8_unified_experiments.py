@@ -20,11 +20,14 @@ from mxfp8_error_metrics import (
     BINNED_UNBIASEDNESS_METRICS,
     DEFAULT_BIN_MODE,
     DEFAULT_QUANTILE_EDGES,
+    DEFAULT_REFERENCE_DTYPE,
     DEFAULT_RMS_RATIO_EDGES,
     METRICS,
     UNBIASEDNESS_METRICS,
     MetricContext,
     baseline_comparison,
+    canonical_reference_dtype,
+    compute_reference_matmul,
     validate_bin_config,
 )
 from mxfp8_inputs import CASE_OPERANDS, basic_inputs
@@ -75,6 +78,7 @@ class ExperimentConfig:
     a5_candidates: tuple = ()
     mae_margin: float = 0.01
     ulp_format: str = "bf16"
+    reference_dtype: str = DEFAULT_REFERENCE_DTYPE  # "fp64"（默认高精度参考）或 "fp32"（旧复现口径）
     bin_mode: str = DEFAULT_BIN_MODE
     bin_quantile_edges: tuple = DEFAULT_QUANTILE_EDGES
     bin_rms_ratio_edges: tuple = DEFAULT_RMS_RATIO_EDGES
@@ -111,6 +115,8 @@ class ExperimentConfig:
             raise ValueError("CPU_THREADS>0，MAE_MARGIN 为有限非负数")
         if self.ulp_format not in ("bf16", "fp32"):
             raise ValueError("ULP_FORMAT 必须为 bf16 或 fp32")
+        ref_dt = canonical_reference_dtype(self.reference_dtype)
+        object.__setattr__(self, "reference_dtype", ref_dt)
         validate_bin_config(self.bin_mode, self.bin_quantile_edges, self.bin_rms_ratio_edges)
         if self.full_bit_sweep:
             if self.architecture.scheme in ("a5_mxfp8", "deepseek_v3_a5"):
@@ -134,17 +140,20 @@ class ExperimentConfig:
 
 
 def _baseline_architecture_for(arch: ArchConfig) -> tuple[ArchConfig, str, str]:
+    """构造与待测方案保持同一最终舍入模式的精确对阶基线，避免对阶增量混入舍入模式差异。"""
     if arch.scheme == "h100_tensor_fp8":
+        rnd = arch.fp22_rounding
         return (
-            replace(arch, align_frac_bits=None, fp22_rounding="rne"),
-            "all_alignment_exact_block32_fp22_rne",
-            "rne",
+            replace(arch, align_frac_bits=None, fp22_rounding=rnd),
+            f"all_alignment_exact_block32_fp22_{rnd}",
+            rnd,
         )
     if arch.scheme == "deepseek_v3_fp8":
+        rnd = arch.fp22_rounding
         return (
-            replace(arch, align_frac_bits=None, fp22_rounding="rne"),
-            f"all_alignment_exact_tile{arch.tile_k}_fp22_rne_fp32_inter",
-            "rne",
+            replace(arch, align_frac_bits=None, fp22_rounding=rnd),
+            f"all_alignment_exact_tile{arch.tile_k}_fp22_{rnd}_fp32_inter",
+            rnd,
         )
     if arch.scheme == "deepseek_v3_a5":
         return (
@@ -171,10 +180,11 @@ def _baseline_architecture_for(arch: ArchConfig) -> tuple[ArchConfig, str, str]:
             "rne",
         )
     if arch.scheme == "b200_mxfp8":
+        rnd = arch.fp32_rounding
         return (
-            replace(arch, align_frac_bits=None, fp32_rounding="rne"),
-            "all_alignment_exact_block32_fp32_rne",
-            "rne",
+            replace(arch, align_frac_bits=None, fp32_rounding=rnd),
+            f"all_alignment_exact_block32_fp32_{rnd}",
+            rnd,
         )
     raise ValueError(f"Unsupported scheme: {arch.scheme!r}")
 
@@ -213,10 +223,11 @@ CONTRIBUTION_METRICS = (
 
 
 def error_contribution_rows(metadata, width_label, metrics, baseline_metrics, *,
-                            arch: ArchConfig, is_default=False):
-    """总误差 = 精确对阶基线误差 + 待测方案相对基线的增量。"""
+                            arch: ArchConfig, is_default=False, direct_vs_baseline=None):
+    """总误差 = 精确对阶基线误差 + 待测方案相对基线的有符号指标增量（可正可负）。"""
     rounding = _candidate_rounding_name(arch)
-    baseline_rounding = metadata.get("baseline_rounding", "rne")
+    baseline_rounding = metadata.get("baseline_rounding", rounding)
+    direct = direct_vs_baseline or {}
     extra_bits = (
         {
             "align_frac_bits": width_label,
@@ -245,10 +256,13 @@ def error_contribution_rows(metadata, width_label, metrics, baseline_metrics, *,
             **metadata, **extra_bits, "metric": metric,
             "is_default": is_default, "combined": total,
             "baseline_contribution": base, "unified_contribution": increment,
+            "metric_increment_vs_baseline": increment,
+            "direct_vs_baseline_rmse": direct.get("rmse"),
+            "direct_vs_baseline_mae": direct.get("mae"),
             "baseline_pct": base_pct,
             "unified_pct": uni_pct,
             "ratio_status": status,
-            "method": f"metric(candidate_{rounding}, R) - metric(exact_alignment_{baseline_rounding}, R)",
+            "method": f"signed_metric_increment: metric(candidate_{rounding}, R) - metric(exact_alignment_{baseline_rounding}, R)",
         })
     return rows
 
@@ -264,8 +278,9 @@ def _mean_metrics(output, context):
 
 
 def error_contribution_quant_rows(metadata, width_label, metrics, baseline_metrics, quant_metrics, *,
-                                  arch: ArchConfig, is_default=False):
-    """Telescoping metric increments, ALL measured against unquantized FP32 @ R0."""
+                                  arch: ArchConfig, is_default=False, direct_vs_baseline=None):
+    """Telescoping signed metric increments, ALL measured against unquantized reference R0."""
+    direct = direct_vs_baseline or {}
     extra_bits = (
         {
             "align_frac_bits": width_label,
@@ -299,13 +314,16 @@ def error_contribution_quant_rows(metadata, width_label, metrics, baseline_metri
             **metadata, **extra_bits, "metric": metric,
             "is_default": is_default, "combined": total,
             "quant_contribution": quant, "baseline_contribution": base, "unified_contribution": unified,
+            "metric_increment_vs_baseline": unified,
+            "direct_vs_baseline_rmse": direct.get("rmse"),
+            "direct_vs_baseline_mae": direct.get("mae"),
             "quant_pct": q_pct,
             "baseline_pct": b_pct,
             "unified_pct": u_pct,
             "quant_metric": quant, "baseline_total_metric": base_total, "candidate_total_metric": total,
             "closure_residual": residual,
             "ratio_status": status,
-            "method": "quant=m(Rq,R0); baseline=m(B,R0)-quant; unified=m(U,R0)-m(B,R0)",
+            "method": "signed_metric_increment: quant=m(Rq,R0); baseline=m(B,R0)-quant; unified=m(U,R0)-m(B,R0)",
         })
     return rows
 
@@ -322,7 +340,8 @@ def error_binned_contribution_rows(metadata, width_label, binned_metrics, baseli
                                    arch: ArchConfig, is_default=False):
     """按原始高精度真值 |R0| 分段的纯计算两项分解归因表行（误差本身仍相对反量化真值 R 计算）。"""
     rounding = _candidate_rounding_name(arch)
-    baseline_rounding = metadata.get("baseline_rounding", "rne")
+    baseline_rounding = metadata.get("baseline_rounding", rounding)
+    default_bin_ref = f"unquantized_input_{metadata.get('reference_dtype', DEFAULT_REFERENCE_DTYPE)}_matmul"
     extra_bits = (
         {
             "align_frac_bits": width_label,
@@ -338,7 +357,7 @@ def error_binned_contribution_rows(metadata, width_label, binned_metrics, baseli
     for cand_bin, base_bin in zip(binned_metrics, baseline_binned):
         bin_meta = {
             "bin_mode": cand_bin["bin_mode"],
-            "bin_reference_kind": cand_bin.get("bin_reference_kind", "unquantized_input_fp32_matmul"),
+            "bin_reference_kind": cand_bin.get("bin_reference_kind", default_bin_ref),
             "bin_index": cand_bin["bin_index"],
             "bin_label": cand_bin["bin_label"],
             "bin_lo": cand_bin["bin_lo"],
@@ -366,12 +385,13 @@ def error_binned_contribution_rows(metadata, width_label, binned_metrics, baseli
                 **metadata, **extra_bits, **bin_meta, "metric": metric,
                 "is_default": is_default, "combined": total,
                 "baseline_contribution": base, "unified_contribution": increment,
+                "metric_increment_vs_baseline": increment,
                 "baseline_pct": base_pct,
                 "unified_pct": uni_pct,
                 "global_share_pct": g_share,
                 "baseline_global_share_pct": b_g_share,
                 "ratio_status": status,
-                "method": f"binned_by_R0: metric(candidate_{rounding}, R) - metric(exact_alignment_{baseline_rounding}, R)",
+                "method": f"binned_by_R0 signed_metric_increment: metric(candidate_{rounding}, R) - metric(exact_alignment_{baseline_rounding}, R)",
             })
     return rows
 
@@ -379,6 +399,7 @@ def error_binned_contribution_rows(metadata, width_label, binned_metrics, baseli
 def error_binned_contribution_quant_rows(metadata, width_label, binned_metrics, baseline_binned, quant_binned, *,
                                          arch: ArchConfig, is_default=False):
     """按原始高精度真值 |R0| 分段的端到端三项分解归因表行。"""
+    default_bin_ref = f"unquantized_input_{metadata.get('reference_dtype', DEFAULT_REFERENCE_DTYPE)}_matmul"
     extra_bits = (
         {
             "align_frac_bits": width_label,
@@ -394,7 +415,7 @@ def error_binned_contribution_quant_rows(metadata, width_label, binned_metrics, 
     for cand_bin, base_bin, quant_bin in zip(binned_metrics, baseline_binned, quant_binned):
         bin_meta = {
             "bin_mode": cand_bin["bin_mode"],
-            "bin_reference_kind": cand_bin.get("bin_reference_kind", "unquantized_input_fp32_matmul"),
+            "bin_reference_kind": cand_bin.get("bin_reference_kind", default_bin_ref),
             "bin_index": cand_bin["bin_index"],
             "bin_label": cand_bin["bin_label"],
             "bin_lo": cand_bin["bin_lo"],
@@ -428,6 +449,7 @@ def error_binned_contribution_quant_rows(metadata, width_label, binned_metrics, 
                 **metadata, **extra_bits, **bin_meta, "metric": metric,
                 "is_default": is_default, "combined": total,
                 "quant_contribution": quant, "baseline_contribution": base, "unified_contribution": unified,
+                "metric_increment_vs_baseline": unified,
                 "quant_pct": q_pct,
                 "baseline_pct": b_pct,
                 "unified_pct": u_pct,
@@ -437,7 +459,7 @@ def error_binned_contribution_quant_rows(metadata, width_label, binned_metrics, 
                 "quant_global_share_pct": q_g_share,
                 "closure_residual": residual,
                 "ratio_status": status,
-                "method": "binned: quant=m(Rq,R0); baseline=m(B,R0)-quant; unified=m(U,R0)-m(B,R0)",
+                "method": "binned signed_metric_increment: quant=m(Rq,R0); baseline=m(B,R0)-quant; unified=m(U,R0)-m(B,R0)",
             })
     return rows
 
@@ -452,6 +474,10 @@ def _unbiasedness_row(common, *, scope, role, width_label, metrics, is_default=F
         "format_label": common["format_label"],
         "scale_granularity_label": common["scale_granularity_label"],
         "scale_format": common.get("scale_format"),
+        "reference_dtype": common.get("reference_dtype"),
+        "zero_block_scale_mode": common.get("zero_block_scale_mode"),
+        "left_zero_block_pct": common.get("left_zero_block_pct"),
+        "right_zero_block_pct": common.get("right_zero_block_pct"),
         "width_label": width_label,
         "is_default": is_default,
         "M": common["M"],
@@ -478,6 +504,8 @@ def _unbiasedness_binned_rows(common, *, scope, role, width_label, binned_metric
             "scheme": common["scheme"],
             "format_label": common["format_label"],
             "scale_format": common.get("scale_format"),
+            "reference_dtype": common.get("reference_dtype"),
+            "zero_block_scale_mode": common.get("zero_block_scale_mode"),
             "width_label": width_label,
             "is_default": is_default,
             "bin_mode": item["bin_mode"],
@@ -558,12 +586,15 @@ def _debug_case(case, prepared, reference, baseline, output, context, config, de
     error = float(trace["output"]) - float(reference[row, col])
     baseline_value = float(base_trace["output"])
     trace.update(
-        case=case, row=row, col=col, R_fp32_matmul=float(reference[row, col]),
+        case=case, row=row, col=col,
+        reference_dtype=config.reference_dtype,
+        reference_kind=context.reference_kind,
+        R_reference_matmul=float(reference[row, col]),
         B_exact_alignment=baseline_value, error_vs_R=error,
         absolute_error_vs_R=abs(error), relative_error_vs_R=abs(error) / context.rel_denominator[row, col],
         debug_batch_checked=config.check_debug_with_batch,
     )
-    print(f"debug [{arch.scheme}] {case}[{row},{col}]: R={reference[row,col]:.12e}, "
+    print(f"debug [{arch.scheme}] {case}[{row},{col}]: R({config.reference_dtype})={reference[row,col]:.12e}, "
           f"B={baseline[row,col]:.12e}, output={output[row,col]:.12e}, error={error:.12e}", flush=True)
     focus = trace["focus_trace"]
     if config.print_debug_products and focus and focus.get("operands"):
@@ -582,8 +613,12 @@ def _debug_case(case, prepared, reference, baseline, output, context, config, de
     return trace
 
 
-def _prepare_case_operands(case, X, Y, arch: ArchConfig, fp8_format: str):
-    """按方案做尾块补 0 对齐与量化，并构造反量化矩阵 X_dq / Y_dq。"""
+def _prepare_case_operands(case, X, Y, arch: ArchConfig, fp8_format: str, *,
+                           reference_dtype: str = DEFAULT_REFERENCE_DTYPE):
+    """按方案做尾块补 0 对齐与量化，并按 reference_dtype 构造反量化矩阵 X_dq / Y_dq。"""
+    ref_dtype = canonical_reference_dtype(reference_dtype)
+    dq_dtype = np.float64 if ref_dtype == "fp64" else np.float32
+    input_dtype = str(np.asarray(X).dtype)
     M_orig, K_orig = X.shape
     N_orig = Y.shape[1]
     if arch.scheme == "h100_tensor_fp8":
@@ -591,26 +626,34 @@ def _prepare_case_operands(case, X, Y, arch: ArchConfig, fp8_format: str):
         Y_pad, _ = pad_matrix_zeros(Y, row_align=BLOCK_K, col_align=1)
         a, sa = quantize_bf16_to_fp8_tensor(X_pad, fp8_format)
         b, sb = quantize_bf16_to_fp8_tensor(Y_pad, fp8_format)
-        X_dq = dequantize_fp8_tensor(a, sa, fp8_format, out_dtype=np.float32)
-        Y_dq = dequantize_fp8_tensor(b, sb, fp8_format, out_dtype=np.float32)
+        X_dq = dequantize_fp8_tensor(a, sa, fp8_format, out_dtype=dq_dtype)
+        Y_dq = dequantize_fp8_tensor(b, sb, fp8_format, out_dtype=dq_dtype)
         return {
             "a": a, "sa": sa, "b": b, "sb": sb, "X_dq": X_dq, "Y_dq": Y_dq,
             "M_orig": M_orig, "N_orig": N_orig, "K_orig": K_orig,
             "M_pad": X_pad.shape[0], "N_pad": Y_pad.shape[1], "K_pad": X_pad.shape[1],
             "left_scale_granularity": "tensor", "right_scale_granularity": "tensor",
             "gain": float(sa) * float(sb),
+            "reference_dtype": ref_dtype, "dequant_dtype": ref_dtype, "input_dtype": input_dtype,
+            "left_zero_block_pct": None, "right_zero_block_pct": None,
         }
     if arch.scheme in ("deepseek_v3_fp8", "deepseek_v3_a5"):
         (a_bm, a_bn), (b_bm, b_bn) = deepseek_case_tile_shapes(case, tile_k=arch.tile_k)
         X_pad, _ = pad_matrix_zeros(X, row_align=a_bm, col_align=a_bn)
         Y_pad, _ = pad_matrix_zeros(Y, row_align=b_bm, col_align=b_bn)
-        a, sa = quantize_bf16_to_fp8_tile(X_pad, a_bm, a_bn, fp8_format=fp8_format, scale_format=arch.scale_format)
-        b, sb = quantize_bf16_to_fp8_tile(Y_pad, b_bm, b_bn, fp8_format=fp8_format, scale_format=arch.scale_format)
+        a, sa = quantize_bf16_to_fp8_tile(
+            X_pad, a_bm, a_bn, fp8_format=fp8_format, scale_format=arch.scale_format,
+            zero_block_scale_mode=arch.zero_block_scale_mode,
+        )
+        b, sb = quantize_bf16_to_fp8_tile(
+            Y_pad, b_bm, b_bn, fp8_format=fp8_format, scale_format=arch.scale_format,
+            zero_block_scale_mode=arch.zero_block_scale_mode,
+        )
         X_dq = dequantize_fp8_tile(
-            a, sa, a_bm, a_bn, fp8_format=fp8_format, scale_format=arch.scale_format, out_dtype=np.float32
+            a, sa, a_bm, a_bn, fp8_format=fp8_format, scale_format=arch.scale_format, out_dtype=dq_dtype
         )[:M_orig, :]
         Y_dq = dequantize_fp8_tile(
-            b, sb, b_bm, b_bn, fp8_format=fp8_format, scale_format=arch.scale_format, out_dtype=np.float32
+            b, sb, b_bm, b_bn, fp8_format=fp8_format, scale_format=arch.scale_format, out_dtype=dq_dtype
         )[:, :N_orig]
         return {
             "a": a, "sa": sa, "b": b, "sb": sb, "X_dq": X_dq, "Y_dq": Y_dq,
@@ -618,21 +661,43 @@ def _prepare_case_operands(case, X, Y, arch: ArchConfig, fp8_format: str):
             "M_orig": M_orig, "N_orig": N_orig, "K_orig": K_orig,
             "M_pad": X_pad.shape[0], "N_pad": Y_pad.shape[1], "K_pad": X_pad.shape[1],
             "left_scale_granularity": f"{a_bm}x{a_bn}", "right_scale_granularity": f"{b_bm}x{b_bn}",
+            "reference_dtype": ref_dtype, "dequant_dtype": ref_dtype, "input_dtype": input_dtype,
+            "left_zero_block_pct": None, "right_zero_block_pct": None,
         }
     if arch.scheme in ("a5_mxfp8", "b200_mxfp8"):
         X_pad, _ = pad_matrix_zeros(X, row_align=1, col_align=BLOCK_K)
         Y_pad, _ = pad_matrix_zeros(Y, row_align=BLOCK_K, col_align=1)
-        a, sa = quantize_bf16_to_mxfp8(X_pad, axis=1, fp8_format=fp8_format)
-        b, sb = quantize_bf16_to_mxfp8(Y_pad, axis=0, fp8_format=fp8_format)
-        X_dq = dequantize_mxfp8(a, sa, axis=1, fp8_format=fp8_format, out_dtype=np.float32)
-        Y_dq = dequantize_mxfp8(b, sb, axis=0, fp8_format=fp8_format, out_dtype=np.float32)
+        a, sa = quantize_bf16_to_mxfp8(
+            X_pad, axis=1, fp8_format=fp8_format, zero_block_scale_mode=arch.zero_block_scale_mode
+        )
+        b, sb = quantize_bf16_to_mxfp8(
+            Y_pad, axis=0, fp8_format=fp8_format, zero_block_scale_mode=arch.zero_block_scale_mode
+        )
+        X_dq = dequantize_mxfp8(a, sa, axis=1, fp8_format=fp8_format, out_dtype=dq_dtype)
+        Y_dq = dequantize_mxfp8(b, sb, axis=0, fp8_format=fp8_format, out_dtype=dq_dtype)
+        # 按原始非零性统计 32 项全零块比例（不以 scale==0x00 作为判定条件）
+        k_blocks = X_pad.shape[1] // BLOCK_K
+        left_zero_blk_pct = float(100.0 * np.mean(np.all(X_pad.reshape(M_orig, k_blocks, BLOCK_K) == 0.0, axis=2)))
+        right_zero_blk_pct = float(100.0 * np.mean(np.all(Y_pad.reshape(k_blocks, BLOCK_K, N_orig) == 0.0, axis=1)))
         return {
             "a": a, "sa": sa, "b": b, "sb": sb, "X_dq": X_dq, "Y_dq": Y_dq,
             "M_orig": M_orig, "N_orig": N_orig, "K_orig": K_orig,
             "M_pad": X_pad.shape[0], "N_pad": Y_pad.shape[1], "K_pad": X_pad.shape[1],
             "left_scale_granularity": "1x32", "right_scale_granularity": "32x1",
+            "reference_dtype": ref_dtype, "dequant_dtype": ref_dtype, "input_dtype": input_dtype,
+            "left_zero_block_pct": left_zero_blk_pct, "right_zero_block_pct": right_zero_blk_pct,
         }
     raise ValueError(f"Unsupported scheme: {arch.scheme!r}")
+
+
+def compute_reference_pair(prepared, X, Y, *, reference_dtype: str | None = None):
+    """统一生成纯计算参考 R = X_dq @ Y_dq 与端到端参考 R0 = X @ Y（供普通实验与 rank_accum 复用）。"""
+    ref_dtype = canonical_reference_dtype(
+        prepared.get("reference_dtype", DEFAULT_REFERENCE_DTYPE) if reference_dtype is None else reference_dtype
+    )
+    R = compute_reference_matmul(prepared["X_dq"], prepared["Y_dq"], reference_dtype=ref_dtype)
+    R0 = compute_reference_matmul(X, Y, reference_dtype=ref_dtype)
+    return R, R0
 
 
 def _simulate_for_scheme(prepared, architecture: ArchConfig, fp8_format: str):
@@ -684,6 +749,10 @@ def run_experiment(config, *, input_batch=None):
     arrays = {}
     versions = {"python": platform.python_version(), "numpy": np.__version__, "torch": None}
     display_sample = scheme_display_info(arch_default, config.case_fp8_formats[config.cases[0]])
+    ref_dtype = config.reference_dtype
+    pure_ref_kind = f"dequantized_{ref_dtype}_matmul"
+    e2e_ref_kind = f"unquantized_input_{ref_dtype}_matmul"
+    writeback_dtype = "fp64_restored_from_fp22" if arch_default.scheme == "h100_tensor_fp8" else "fp32"
     experiment_info = {
         "package_version": "v6",
         "scheme": arch_default.scheme,
@@ -691,6 +760,11 @@ def run_experiment(config, *, input_batch=None):
         "scale_granularity_label": display_sample["scale_granularity_label"],
         "accumulator_format": display_sample["accumulator_format"],
         "scale_restore_position": display_sample["scale_restore_position"],
+        "reference_dtype": ref_dtype,
+        "dequant_dtype": ref_dtype,
+        "writeback_dtype": writeback_dtype,
+        "zero_block_scale_mode": arch_default.zero_block_scale_mode,
+        "c_base_exp_offset": arch_default.effective_c_base_exp_offset() if arch_default.scheme in ("a5_mxfp8", "deepseek_v3_a5") else None,
         "tail_policy": "zero_pad",
         "bin_mode": config.bin_mode,
         "configuration": config,
@@ -699,7 +773,8 @@ def run_experiment(config, *, input_batch=None):
     }
     print(
         f"[{arch_default.scheme}] {display_sample['format_label']} | "
-        f"Scale={display_sample['scale_granularity_label']} | 默认位宽={arch_default.width_label()} | 分段={config.bin_mode}",
+        f"Scale={display_sample['scale_granularity_label']} | 默认位宽={arch_default.width_label()} | "
+        f"参考={ref_dtype} | 分段={config.bin_mode}",
         flush=True,
     )
 
@@ -741,10 +816,10 @@ def run_experiment(config, *, input_batch=None):
         for case, X, Y in pairs:
             fp8_format = canonical_fp8_format(config.case_fp8_formats[case])
             disp = scheme_display_info(arch_default, fp8_format, case=case)
-            prepared = _prepare_case_operands(case, X, Y, arch_default, fp8_format)
+            prepared = _prepare_case_operands(case, X, Y, arch_default, fp8_format, reference_dtype=ref_dtype)
             X_dq, Y_dq = prepared["X_dq"], prepared["Y_dq"]
             if not np.isfinite(X_dq).all() or not np.isfinite(Y_dq).all():
-                raise ValueError(f"{case}: 反量化结果超出 FP32 范围")
+                raise ValueError(f"{case}: 反量化结果超出 {ref_dtype.upper()} 范围")
             pad_note = (
                 f" (K: {prepared['K_orig']}->{prepared['K_pad']}, "
                 f"M_pad={prepared['M_pad']}, N_pad={prepared['N_pad']})"
@@ -763,20 +838,25 @@ def run_experiment(config, *, input_batch=None):
                 "bin_quantile_edges": config.bin_quantile_edges,
                 "bin_rms_ratio_edges": config.bin_rms_ratio_edges,
             }
-            R = (X_dq @ Y_dq).astype(np.float32)
-            R0 = (np.asarray(X, dtype=np.float32) @ np.asarray(Y, dtype=np.float32)).astype(np.float32)
+            R, R0 = compute_reference_pair(prepared, X, Y, reference_dtype=ref_dtype)
+            # 计算完参考矩阵后及时释放临时反量化矩阵以降低大矩阵 FP64 峰值内存
+            prepared.pop("X_dq", None)
+            prepared.pop("Y_dq", None)
+            del X_dq, Y_dq
             quant_context = MetricContext(
                 R0,
                 ulp_format=config.ulp_format,
                 case=case,
-                bin_reference_kind="unquantized_input_fp32_matmul",
+                reference_kind=e2e_ref_kind,
+                bin_reference_kind=e2e_ref_kind,
                 **bin_kwargs,
             )
             context = MetricContext(
                 R,
                 ulp_format=config.ulp_format,
                 case=case,
-                bin_reference_kind="unquantized_input_fp32_matmul",
+                reference_kind=pure_ref_kind,
+                bin_reference_kind=e2e_ref_kind,
                 prebuilt_mag_bins=(quant_context.mag_bin_specs, quant_context.mag_bin_indices),
                 **bin_kwargs,
             )
@@ -823,15 +903,23 @@ def run_experiment(config, *, input_batch=None):
                 "include_zero_in_c_alignment": arch_default.include_zero_in_c_alignment,
                 "fp22_rounding": arch_default.fp22_rounding,
                 "fp32_rounding": arch_default.fp32_rounding,
+                "zero_block_scale_mode": arch_default.zero_block_scale_mode,
                 "group_alignment": arch_default.group_alignment,
                 "c_rounding": arch_default.c_rounding,
+                "c_base_exp_offset": arch_default.effective_c_base_exp_offset() if arch_default.scheme in ("a5_mxfp8", "deepseek_v3_a5") else None,
                 "zero_participates_in_intra_alignment": arch_default.zero_participates_in_intra_alignment,
                 "zero_participates_in_group_alignment": arch_default.zero_participates_in_group_alignment,
                 "bypass_c_when_partial_zero": arch_default.bypass_c_when_partial_zero,
                 "X_tensor_scale": float(prepared["sa"]) if arch_default.scheme == "h100_tensor_fp8" else None,
                 "Y_tensor_scale": float(prepared["sb"]) if arch_default.scheme == "h100_tensor_fp8" else None,
                 "scale_ab": prepared.get("gain"),
-                "reference_kind": "dequantized_fp32_matmul",
+                "input_dtype": prepared["input_dtype"],
+                "dequant_dtype": ref_dtype,
+                "reference_dtype": ref_dtype,
+                "writeback_dtype": writeback_dtype,
+                "left_zero_block_pct": prepared.get("left_zero_block_pct"),
+                "right_zero_block_pct": prepared.get("right_zero_block_pct"),
+                "reference_kind": pure_ref_kind,
                 "baseline_kind": baseline_kind,
                 "baseline_rounding": baseline_rounding,
                 "baseline_fp22_rounding": baseline_rounding,
@@ -872,6 +960,7 @@ def run_experiment(config, *, input_batch=None):
                 "default": {k: v for k, v in selected.items() if k not in ("output", "internal_acc")},
                 "baseline": {k: v for k, v in baseline.items() if k not in ("output", "internal_acc")},
                 "metric_context": context.metadata(),
+                "quant_metric_context": quant_context.metadata(),
             })
             print(
                 f"  {arch_default.width_label()}: pure MAE={selected['metrics']['err_mean']:.6e} "
@@ -963,24 +1052,30 @@ def run_experiment(config, *, input_batch=None):
                 (arch, result) for arch, result in cache.items()
                 if arch != baseline_architecture or arch == arch_default
             ]
+            base_out64 = baseline["output"].astype(np.float64)
             for arch, result in candidate_results:
                 w_label = arch.width_label()
                 is_def = arch == arch_default
+                diff_vs_base = result["output"].astype(np.float64) - base_out64
+                direct_vs_base = {
+                    "rmse": float(np.sqrt(np.mean(diff_vs_base * diff_vs_base))),
+                    "mae": float(np.mean(np.abs(diff_vs_base))),
+                }
                 quant_common = {
                     **common,
-                    "reference_kind": "unquantized_input_fp32_matmul",
+                    "reference_kind": e2e_ref_kind,
                     "relative_floor": quant_context.rel_floor,
                     "kl_bucket_count": quant_context.n_bins,
                 }
                 contributions.extend(error_contribution_rows(
                     common, w_label, result["metrics"], baseline["metrics"],
-                    arch=arch, is_default=is_def,
+                    arch=arch, is_default=is_def, direct_vs_baseline=direct_vs_base,
                 ))
                 contributions_quant.extend(error_contribution_quant_rows(
                     quant_common,
                     w_label, result["quant_metrics"],
                     baseline_quant_metrics, quant_metrics,
-                    arch=arch, is_default=is_def,
+                    arch=arch, is_default=is_def, direct_vs_baseline=direct_vs_base,
                 ))
                 binned_contributions.extend(error_binned_contribution_rows(
                     common, w_label, result["binned"], baseline["binned"],

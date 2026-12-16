@@ -96,7 +96,7 @@ def _configure_signatures(lib):
         _I8_P, _I8_P, _I8_P, _I8_P, _I64_P, _I64_P, _F32_P, _F32_P,
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         _F32_P, _U8_P,
     ]
@@ -105,7 +105,7 @@ def _configure_signatures(lib):
     lib.sim_a5_c.argtypes = [
         _I8_P, _I8_P, _I8_P, _I8_P, _I64_P, _I64_P, _I16_P, _I16_P,
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         _U32_P, _U8_P,
     ]
@@ -230,8 +230,9 @@ def verify_c_kernel_bit_exact():
     rng = np.random.default_rng(20261207)
     X = (rng.standard_normal((5, 128)) * 0.6).astype(np.float32)
     Y = (rng.standard_normal((128, 6)) * 0.5).astype(np.float32)
-    # 注入全零块、超大离群值、极小数与负零边界
+    # 注入全零块、空 16 项半组、超大离群值、极小数与负零边界
     X[1, 32:64] = 0.0
+    X[3, 16:32] = 0.0
     Y[64:96, 2] = 0.0
     X[0, 3] = 250.0
     Y[3, 0] = -180.0
@@ -268,11 +269,15 @@ def verify_c_kernel_bit_exact():
                        group_alignment="preserve", c_rounding="align_rtz_then_rne",
                        include_zero_in_c_alignment=False),
             ArchConfig(scheme="deepseek_v3_a5", scale_format=sfmt, tile_k=128,
+                       intra_frac_bits=18, inter_frac_bits=23, c_align_frac_bits=23,
+                       zero_participates_in_intra_alignment=False, zero_participates_in_group_alignment=True,
+                       include_zero_in_c_alignment=False),
+            ArchConfig(scheme="deepseek_v3_a5", scale_format=sfmt, tile_k=128,
                        intra_frac_bits=None, inter_frac_bits=None, c_align_frac_bits=None,
                        c_rounding="single_rne", include_zero_in_c_alignment=False),
             ArchConfig(scheme="deepseek_v3_a5", scale_format=sfmt, tile_k=128,
                        intra_frac_bits=20, inter_frac_bits=24, c_align_frac_bits=25,
-                       group_alignment="normalize", c_rounding="align_then_rne",
+                       group_alignment="normalize", c_rounding="align_then_rne", c_base_exp_offset=0,
                        bypass_c_when_partial_zero=False, include_zero_in_c_alignment=True),
         ):
             py_o = _simulate_deepseek_v3_a5_matmul_py(a, sa, b, sb, 1, 6, cfg, fp8_format="e4m3")
@@ -282,33 +287,39 @@ def verify_c_kernel_bit_exact():
                     f"C 内核自检失败：deepseek_v3_a5 sfmt={sfmt} {cfg.width_label()} 与 Python 位模式不一致"
                 )
 
-    # 3. A5 MXFP8 (default, exact, normalize, align_then_rne)
+    # 3. A5 MXFP8 (default, (False,True), exact, normalize, align_then_rne with offset 0 & -5)
     a3, sa3 = quantize_bf16_to_mxfp8(X, axis=1)
     b3, sb3 = quantize_bf16_to_mxfp8(Y, axis=0)
     for cfg in (
         ArchConfig(scheme="a5_mxfp8", scale_format="e8m0", intra_frac_bits=18, inter_frac_bits=23,
                    c_align_frac_bits=23, group_alignment="preserve", c_rounding="align_rtz_then_rne",
                    include_zero_in_c_alignment=False),
+        ArchConfig(scheme="a5_mxfp8", scale_format="e8m0", intra_frac_bits=18, inter_frac_bits=23,
+                   c_align_frac_bits=23, zero_participates_in_intra_alignment=False,
+                   zero_participates_in_group_alignment=True, include_zero_in_c_alignment=False),
         ArchConfig(scheme="a5_mxfp8", scale_format="e8m0", intra_frac_bits=None, inter_frac_bits=None,
                    c_align_frac_bits=None, c_rounding="single_rne", include_zero_in_c_alignment=False),
         ArchConfig(scheme="a5_mxfp8", scale_format="e8m0", intra_frac_bits=20, inter_frac_bits=24,
                    c_align_frac_bits=25, group_alignment="normalize", c_rounding="align_then_rne",
-                   bypass_c_when_partial_zero=False, include_zero_in_c_alignment=True),
+                   c_base_exp_offset=0, bypass_c_when_partial_zero=False, include_zero_in_c_alignment=True),
+        ArchConfig(scheme="a5_mxfp8", scale_format="e8m0", intra_frac_bits=20, inter_frac_bits=24,
+                   c_align_frac_bits=25, group_alignment="normalize", c_rounding="align_then_rne",
+                   c_base_exp_offset=-5, bypass_c_when_partial_zero=False, include_zero_in_c_alignment=True),
     ):
         py_o = _simulate_a5_matmul_py(a3, sa3, b3, sb3, cfg, fp8_format="e4m3")
         c_o = run_a5_c(a3, sa3, b3, sb3, cfg, "e4m3", num_threads=2)
         if not np.array_equal(py_o.view(np.uint32), c_o.view(np.uint32)):
             raise RuntimeError(f"C 内核自检失败：a5_mxfp8 {cfg.width_label()} 与 Python 位模式不一致")
 
-    # 4. B200 MXFP8 (P=25, P=None, rne/rz)
-    for P, rnd in ((25, "rne"), (25, "rz"), (None, "rne")):
+    # 4. B200 MXFP8 (P=25/None, rne/rz, zero_in_align True/False)
+    for P, rnd, zalign in ((25, "rne", True), (25, "rne", False), (25, "rz", False), (None, "rne", True)):
         cfg = ArchConfig(scheme="b200_mxfp8", scale_format="e8m0", align_frac_bits=P,
-                         zero_participates_in_alignment=True, include_zero_in_c_alignment=False,
+                         zero_participates_in_alignment=zalign, include_zero_in_c_alignment=False,
                          fp32_rounding=rnd)
         py_o = _simulate_b200_matmul_py(a3, sa3, b3, sb3, cfg, fp8_format="e4m3")
         c_o = run_b200_c(a3, sa3, b3, sb3, cfg, "e4m3", num_threads=2)
         if not np.array_equal(py_o.view(np.uint32), c_o.view(np.uint32)):
-            raise RuntimeError(f"C 内核自检失败：b200_mxfp8 P={P} rnd={rnd} 与 Python 位模式不一致")
+            raise RuntimeError(f"C 内核自检失败：b200_mxfp8 P={P} rnd={rnd} zalign={zalign} 与 Python 位模式不一致")
 
     _SELF_TEST_DONE = True
     mode = f"OpenMP {get_num_threads()} 线程" if _LIB_OPENMP else "单线程 C"
@@ -354,7 +365,7 @@ def run_h100_c(A_fp8, sa, B_fp8, sb, config, fmt, *, restore_scale=True, num_thr
         for idx in np.flatnonzero(fallback):
             m, n = divmod(int(idx), N)
             tr = simulate_one_output(A_fp8[m], sa, B_fp8[:, n], sb, config, 0, fp8_format=fmt)
-            out_bits[m, n] = tr["internal_fp22"].view(np.uint32)
+            out_bits[m, n] = tr["output_internal_fp22"].view(np.uint32)
     internal = out_bits.view(np.float32)
     return internal.astype(np.float64) * (float(sa) * float(sb)) if restore_scale else internal
 
@@ -444,6 +455,7 @@ def run_deepseek_v3_a5_c(A_fp8, A_sc, B_fp8, B_sc, a_block_m, b_block_n, config,
         intra_f, inter_f, c_align_f,
         1 if config.group_alignment == "normalize" else 0,
         c_rnd_map[config.c_rounding],
+        int(config.effective_c_base_exp_offset()),
         int(config.zero_participates_in_intra_alignment),
         int(config.zero_participates_in_group_alignment),
         int(config.bypass_c_when_partial_zero),
@@ -499,6 +511,7 @@ def run_a5_c(A_fp8, A_sc, B_fp8, B_sc, config, fmt, *, num_threads=None):
         intra_f, inter_f, c_align_f,
         1 if config.group_alignment == "normalize" else 0,
         c_rnd_map[config.c_rounding],
+        int(config.effective_c_base_exp_offset()),
         int(config.zero_participates_in_intra_alignment),
         int(config.zero_participates_in_group_alignment),
         int(config.bypass_c_when_partial_zero),
