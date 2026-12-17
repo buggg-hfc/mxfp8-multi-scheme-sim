@@ -433,7 +433,12 @@ class _FakeTensor:
     def view(self, dtype):
         if dtype == "bfloat16":
             return _FakeTensor(self._arr.view(np.uint16))
+        if isinstance(dtype, type) and issubclass(dtype, np.generic):
+            return _FakeTensor(self._arr.view(dtype))
         raise NotImplementedError(dtype)
+
+    def tolist(self):
+        return self._arr.tolist()
 
     def float(self):
         if self._arr.dtype == np.uint16:
@@ -570,6 +575,120 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
         else:
             sys.modules["torch"] = saved_torch
     print("[PASS] test_issue1_single_rank_sim_vs_rank_accum_parity")
+
+
+def test_rank_accum_without_weights_pt():
+    """Verify real load_module_batches + rank_accum works on ranks without weights.pt (dense & MoE)."""
+    import importlib
+    import pickle
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bfloat16"
+    fake_torch.float32 = "float32"
+    fake_torch.uint8 = np.uint8
+    fake_torch.int32 = np.int32
+    fake_torch.int64 = np.int64
+
+    def _fake_load(path, map_location="cpu", weights_only=False):
+        with open(path, "rb") as f:
+            return pickle.load(f)
+
+    fake_torch.load = _fake_load
+
+    def _pack_bf16_payload(arr_f32: np.ndarray) -> dict:
+        u32 = np.ascontiguousarray(arr_f32, dtype=np.float32).view(np.uint32)
+        u16 = (u32 >> np.uint32(16)).astype(np.uint16)
+        raw_u8 = u16.view(np.uint8)
+        return {
+            "raw": _FakeTensor(raw_u8),
+            "dtype": "torch.bfloat16",
+            "shape": list(arr_f32.shape),
+            "stride": [int(s // 2) for s in u16.strides],
+            "element_size": 2,
+        }
+
+    def _pack_int64_payload(arr_i64: np.ndarray) -> dict:
+        a = np.ascontiguousarray(arr_i64, dtype=np.int64)
+        return {
+            "raw": _FakeTensor(a.view(np.uint8)),
+            "dtype": "torch.int64",
+            "shape": list(a.shape),
+            "stride": [int(s // 8) for s in a.strides],
+            "element_size": 8,
+        }
+
+    saved_torch = sys.modules.get("torch")
+    sys.modules["torch"] = fake_torch
+    try:
+        import mxfp8_dsv41_pt_runner as runner
+        importlib.reload(runner)
+
+        rng = np.random.default_rng(456)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for rank in ("rank_0", "rank_1"):
+                # 1) Dense module: rank_1 omits weights.pt
+                d_dir = td_path / "bf16" / "step_0001" / rank / "layer_00" / "attn.wq_a"
+                d_dir.mkdir(parents=True, exist_ok=True)
+                act = _bf16(rng.normal(size=(64, 64)) * 0.5)
+                dact = _bf16(rng.normal(size=(64, 32)) * 1e-3)
+                with (d_dir / "activation.pt").open("wb") as f:
+                    pickle.dump({"identity": {"rank": rank}, "records": [{"phase": "forward", "consumer_role": "forward", "payload": _pack_bf16_payload(act)}]}, f)
+                with (d_dir / "activation_grad.pt").open("wb") as f:
+                    pickle.dump({"identity": {"rank": rank}, "records": [{"phase": "backward", "consumer_role": "dgrad", "payload": _pack_bf16_payload(dact)}]}, f)
+                if rank == "rank_0":
+                    w = _bf16(rng.normal(size=(64, 32)) * 0.5)
+                    with (d_dir / "weights.pt").open("wb") as f:
+                        pickle.dump({"identity": {"rank": rank}, "records": [{"phase": "forward", "consumer_role": "forward", "payload": _pack_bf16_payload(w)}]}, f)
+
+                # 2) MoE module with 2 experts: rank_1 omits weights.pt, group_list carried by activation.pt
+                m_dir = td_path / "bf16" / "step_0001" / rank / "layer_00" / "ffn.experts.down_proj"
+                m_dir.mkdir(parents=True, exist_ok=True)
+                g_ends = _pack_int64_payload(np.array([32, 64], dtype=np.int64))
+                m_act = _bf16(rng.normal(size=(64, 32)) * 0.5)
+                m_dact = _bf16(rng.normal(size=(64, 64)) * 1e-3)
+                with (m_dir / "activation.pt").open("wb") as f:
+                    pickle.dump({"identity": {"rank": rank}, "records": [{"phase": "forward", "consumer_role": "forward", "payload": _pack_bf16_payload(m_act), "group_list": g_ends}]}, f)
+                with (m_dir / "activation_grad.pt").open("wb") as f:
+                    pickle.dump({"identity": {"rank": rank}, "records": [{"phase": "backward", "consumer_role": "dgrad", "payload": _pack_bf16_payload(m_dact), "group_list": g_ends}]}, f)
+                if rank == "rank_0":
+                    m_w = _bf16(rng.normal(size=(2, 32, 64)) * 0.5)
+                    with (m_dir / "weights.pt").open("wb") as f:
+                        pickle.dump({"identity": {"rank": rank}, "records": [{"phase": "forward", "consumer_role": "forward", "payload": _pack_bf16_payload(m_w), "group_list": g_ends}]}, f)
+
+            # Requesting A*W on rank_1 (no weights.pt) must still fail cleanly with FileNotFoundError
+            with np.testing.assert_raises(FileNotFoundError):
+                runner.load_module_batches(
+                    td_path / "bf16" / "step_0001" / "rank_1" / "layer_00" / "attn.wq_a",
+                    step="step_0001", rank="rank_1", layer="layer_00", module="attn.wq_a",
+                    cases=("A*W",), selected_experts=(0,),
+                )
+
+            out_ra = td_path / "out_ra"
+            args = runner.parse_args([
+                "--mode", "rank_accum",
+                "--bf16-root", str(td_path / "bf16"),
+                "--output-root", str(out_ra),
+                "--steps", "step_0001",
+                "--layers", "layer_00",
+                "--modules", "attn.wq_a,ffn.experts.down_proj",
+                "--experts", "0",
+                "--schemes", "a5_mxfp8,b200_mxfp8",
+                "--reference-dtype", "fp64",
+            ])
+            runner.run_rank_accum_mode(args)
+            with (out_ra / "dsv41_rank_accum_unbiasedness.csv").open(encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+            # 2 modules x 2 ranks x 2 schemes x 2 scopes = 16 rows
+            assert len(rows) == 16, f"Expected 16 rows, got {len(rows)}"
+            r2_mods = {(r["module"], r["expert"]) for r in rows if int(r["n_ranks_accum"]) == 2}
+            assert r2_mods == {("attn.wq_a", ""), ("ffn.experts.down_proj", "0")}, f"Got {r2_mods}"
+    finally:
+        if saved_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = saved_torch
+    print("[PASS] test_rank_accum_without_weights_pt")
 
 
 # ============================================================
@@ -1093,6 +1212,7 @@ def main():
     test_issue1_end_to_end_experiment_and_results_parser()
     test_issue1_reject_mixed_comparisons()
     test_issue1_single_rank_sim_vs_rank_accum_parity()
+    test_rank_accum_without_weights_pt()
 
     test_issue2_multirank_audit_and_diagnostics()
     test_issue2_zero_block_scale_modes_and_0x00_semantics()

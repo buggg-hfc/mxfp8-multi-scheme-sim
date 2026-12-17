@@ -257,28 +257,33 @@ def _to_fp32_numpy(tensor, label: str) -> np.ndarray:
 
 def _build_case_batch(
     A: np.ndarray,
-    W: np.ndarray,
+    W: np.ndarray | None,
     dA: np.ndarray,
     *,
     cases: tuple[str, ...],
     meta_extra: dict,
 ) -> PtInputBatch:
-    """给定二维 (A, W, dA)，按标准 GEMM 维度组装 A*W / W*dA / dA*A。"""
-    if A.ndim != 2 or W.ndim != 2 or dA.ndim != 2:
-        raise ValueError(f"期望 2D 矩阵，实际 A={A.shape}, W={W.shape}, dA={dA.shape}")
+    """给定二维 (A, W, dA)，按标准 GEMM 维度组装 A*W / W*dA / dA*A（仅跑 dA*A 时允许 W=None）。"""
+    need_weights = any(c in ("A*W", "W*dA") for c in cases)
+    if A.ndim != 2 or dA.ndim != 2:
+        raise ValueError(f"期望 2D 矩阵，实际 A={A.shape}, dA={dA.shape}")
     if A.shape[0] != dA.shape[0]:
         raise ValueError(f"A 与 dA 行数（token 数）不一致：A={A.shape}, dA={dA.shape}")
-    if A.shape[1] != W.shape[0] or W.shape[1] != dA.shape[1]:
-        if A.shape[1] == W.shape[1] and W.shape[0] == dA.shape[1]:
-            W = np.ascontiguousarray(W.T)
-        else:
-            raise ValueError(f"A/W/dA 维度无法匹配：A={A.shape}, W={W.shape}, dA={dA.shape}")
+    if need_weights:
+        if W is None or W.ndim != 2:
+            raise ValueError(f"计算 {cases} 需要 2D 权重矩阵 W，实际 W={None if W is None else W.shape}")
+        if A.shape[1] != W.shape[0] or W.shape[1] != dA.shape[1]:
+            if A.shape[1] == W.shape[1] and W.shape[0] == dA.shape[1]:
+                W = np.ascontiguousarray(W.T)
+            else:
+                raise ValueError(f"A/W/dA 维度无法匹配：A={A.shape}, W={W.shape}, dA={dA.shape}")
 
     case_map = {
-        "A*W": (A, W),
-        "W*dA": (W, np.ascontiguousarray(dA.T)),
         "dA*A": (np.ascontiguousarray(dA.T), A),
     }
+    if need_weights and W is not None:
+        case_map["A*W"] = (A, W)
+        case_map["W*dA"] = (W, np.ascontiguousarray(dA.T))
     operands = {}
     cases_meta = {}
     for case in cases:
@@ -316,25 +321,56 @@ def load_module_batches(
     cases: tuple[str, ...],
     selected_experts: tuple[int, ...] | None,
 ) -> list[tuple[str, int | None, PtInputBatch]]:
-    """加载单个模块目录（weights.pt / activation.pt / activation_grad.pt），返回 [(workload_tag, expert_id, batch), ...]。"""
-    w_data, w_meta, w_recs = load_pt_records(module_dir / "weights.pt")
+    """加载单个模块目录（weights.pt / activation.pt / activation_grad.pt），返回 [(workload_tag, expert_id, batch), ...]。
+
+    仅计算 dA*A（例如 --mode rank_accum）时不需要 weights.pt，兼容非 rank_0 目录不重复落盘 weights.pt 的数据结构。
+    """
+    need_weights = any(c in ("A*W", "W*dA") for c in cases)
     a_data, a_meta, a_recs = load_pt_records(module_dir / "activation.pt")
     da_data, da_meta, da_recs = load_pt_records(module_dir / "activation_grad.pt")
 
-    w_rec = select_record(w_recs, ("forward",))
     a_rec = select_record(a_recs, ("forward",))
     da_rec = select_record(da_recs, ("dgrad", "wgrad"))
-    if w_rec is None or a_rec is None or da_rec is None:
-        raise ValueError(f"{module_dir} 缺少有效 forward/dgrad record")
+    if a_rec is None or da_rec is None:
+        raise ValueError(f"{module_dir} 缺少有效 activation/activation_grad record")
 
-    W_t = decode_record(w_rec, w_meta)
     A_t = decode_record(a_rec, a_meta)
     dA_t = decode_record(da_rec, da_meta)
-    W_np = _to_fp32_numpy(W_t, f"{module_dir}/weights")
     A_np = _to_fp32_numpy(A_t, f"{module_dir}/activation")
     dA_np = _to_fp32_numpy(dA_t, f"{module_dir}/activation_grad")
 
-    if W_np.ndim == 2:
+    w_data = None
+    w_rec = None
+    W_np = None
+    if need_weights:
+        w_data, w_meta, w_recs = load_pt_records(module_dir / "weights.pt")
+        w_rec = select_record(w_recs, ("forward",))
+        if w_rec is None:
+            raise ValueError(f"{module_dir} 缺少有效 weights forward record")
+        W_t = decode_record(w_rec, w_meta)
+        W_np = _to_fp32_numpy(W_t, f"{module_dir}/weights")
+
+    identity = (w_data or {}).get("identity") or a_data.get("identity") or da_data.get("identity")
+
+    if W_np is not None:
+        if W_np.ndim == 2:
+            is_moe = False
+            group_ends = None
+        elif W_np.ndim == 3:
+            is_moe = True
+            group_ends = extract_group_ends(a_rec) or extract_group_ends(w_rec) or extract_group_ends(da_rec)
+            if group_ends is None or len(group_ends) != W_np.shape[0]:
+                raise ValueError(f"{module_dir} MoE 权重 experts={W_np.shape[0]}，但 group_ends={group_ends}")
+        else:
+            raise ValueError(f"{module_dir} 不支持的权重维度 W.shape={W_np.shape}")
+    else:
+        group_ends = extract_group_ends(a_rec) or extract_group_ends(da_rec)
+        if group_ends is None and "experts" in module and (module_dir / "weights.pt").is_file():
+            _, _, w_recs_fallback = load_pt_records(module_dir / "weights.pt")
+            group_ends = extract_group_ends(select_record(w_recs_fallback, ("forward",)))
+        is_moe = group_ends is not None
+
+    if not is_moe:
         batch = _build_case_batch(
             A_np,
             W_np,
@@ -347,47 +383,42 @@ def load_module_batches(
                 "module": module,
                 "expert": None,
                 "module_dir": str(module_dir),
-                "identity": w_data.get("identity"),
+                "identity": identity,
             },
         )
         return [(f"{module}", None, batch)]
 
-    if W_np.ndim == 3:
-        n_experts = W_np.shape[0]
-        group_ends = extract_group_ends(a_rec) or extract_group_ends(w_rec) or extract_group_ends(da_rec)
-        if group_ends is None or len(group_ends) != n_experts:
-            raise ValueError(f"{module_dir} MoE 权重 experts={n_experts}，但 group_ends={group_ends}")
-        expert_ids = list(range(n_experts)) if selected_experts is None else [e for e in selected_experts if 0 <= e < n_experts]
-        out = []
-        starts = [0] + group_ends[:-1]
-        for e in expert_ids:
-            s_idx, e_idx = int(starts[e]), int(group_ends[e])
-            if e_idx <= s_idx:
-                print(f"  [跳过空专家] {step}/{rank}/{layer}/{module}/e{e}: token_range=[{s_idx}, {e_idx})", flush=True)
-                continue
-            A_e = np.ascontiguousarray(A_np[s_idx:e_idx])
-            dA_e = np.ascontiguousarray(dA_np[s_idx:e_idx])
-            W_e = np.ascontiguousarray(W_np[e])
-            batch = _build_case_batch(
-                A_e,
-                W_e,
-                dA_e,
-                cases=cases,
-                meta_extra={
-                    "step": step,
-                    "rank": rank,
-                    "layer": layer,
-                    "module": module,
-                    "expert": e,
-                    "expert_token_range": [s_idx, e_idx],
-                    "module_dir": str(module_dir),
-                    "identity": w_data.get("identity"),
-                },
-            )
-            out.append((f"{module}__e{e}", e, batch))
-        return out
-
-    raise ValueError(f"{module_dir} 不支持的权重维度 W.shape={W_np.shape}")
+    assert group_ends is not None
+    n_experts = W_np.shape[0] if W_np is not None else len(group_ends)
+    expert_ids = list(range(n_experts)) if selected_experts is None else [e for e in selected_experts if 0 <= e < n_experts]
+    out = []
+    starts = [0] + group_ends[:-1]
+    for e in expert_ids:
+        s_idx, e_idx = int(starts[e]), int(group_ends[e])
+        if e_idx <= s_idx:
+            print(f"  [跳过空专家] {step}/{rank}/{layer}/{module}/e{e}: token_range=[{s_idx}, {e_idx})", flush=True)
+            continue
+        A_e = np.ascontiguousarray(A_np[s_idx:e_idx])
+        dA_e = np.ascontiguousarray(dA_np[s_idx:e_idx])
+        W_e = None if W_np is None else np.ascontiguousarray(W_np[e])
+        batch = _build_case_batch(
+            A_e,
+            W_e,
+            dA_e,
+            cases=cases,
+            meta_extra={
+                "step": step,
+                "rank": rank,
+                "layer": layer,
+                "module": module,
+                "expert": e,
+                "expert_token_range": [s_idx, e_idx],
+                "module_dir": str(module_dir),
+                "identity": identity,
+            },
+        )
+        out.append((f"{module}__e{e}", e, batch))
+    return out
 
 
 # ============================================================
