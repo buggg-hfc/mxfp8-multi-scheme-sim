@@ -15,8 +15,9 @@
     ├── mxfp8_unified_numeric.py                # 浮点 LUT、舍入与数值辅助
     ├── mxfp8_error_metrics.py                  # 全局/绝对值分段误差与无偏性统计指标
     ├── mxfp8_unified_experiments.py            # 实验调度、归因分解与 CSV/摘要写出
-    ├── mxfp8_unified_arch_test.py              # 5 套方案配置与单元测试入口
+    ├── mxfp8_unified_arch_test.py              # 6 套方案配置与单元测试入口
     ├── mxfp8_unified_arch_test_npy.py          # 批量 .npy 模块仿真入口（Attention + MoE）
+    ├── mxfp8_overall.py                        # A5、A6、B200 的全矩阵误差，无分段及无偏性统计
     ├── mxfp8_dsv41_pt_runner.py                # DeepSeek-V4.1 多步 .pt 直读与无偏性评测入口
     ├── mxfp8_inputs.py                         # 输入加载与预处理
     ├── mxfp8_reports.py                        # 报表辅助
@@ -65,6 +66,24 @@ assert out.shape == (2, 3) and np.all(out == 64)
 - **调试** 设置 `RUN_MODE = "debug"` 和 `DEBUG_BLOCK`，查看 `debug/*_operands.csv`、`*_rounds.csv` 与 `*_blocks.csv`。独立标量路径用单位为 `2**-272` 的整数校验组内、组间、加 C 和 FP32 写回四段误差之和。调试 JSON 的 `stage_errors_units` 与 `ref_exact` 用于该校验。常规报表仍使用所选浮点参考。
 - **跨方案比较** `scheme_comparison.csv` 中的 `*_ratio_a6_vs_gpu` 使用同一 case 的 B200 默认位宽作为分母，A5 仍使用原有列。中文合并表的比值表头统一为 NPU/GPU。
 
+## 仅运行 A5、A6、B200 整体误差
+
+在仓库根目录执行下列命令。默认选取每个方案的第一组位宽，全量使用三个算子的矩阵元素，三种方案共用一次 E4M3FN + E8M0 量化和 FP64 参考计算。此入口不计算分段、无偏性、精确对阶基线或位宽扫描。需要 NumPy、GCC，读取 .pt 时还需要 PyTorch。
+
+```bash
+# 10 个 .npy 模块
+python3 h100_sim/mxfp8_overall.py --npy-root ../data_BF16 --threads 32
+
+# 或 DeepSeek BF16 dump，使用 step 1/15/30、rank_0、层 0/3/6/9、四种模块、expert 0
+python3 h100_sim/mxfp8_overall.py --bf16-root /dev/shm/dsv41/bf16/module_dump --threads 32
+```
+
+此入口默认以 `nvidia_0x00` 编码全零块。用 `--zero-block-scale-mode legacy_0x7f` 可复现另一种设置。K 尾块补零，输出为 FP32，不做额外写回。默认创建独立结果目录，也可指定 `--output-root`。不会覆盖已有结果。
+
+- `detail.csv` 每个模块、算子、方案一行，逐行落盘。pure 对比反量化输入的 FP64 矩阵乘，e2e 对比原始输入的 FP64 矩阵乘。
+- `median.csv` 按 step、算子和方案分别取各模块指标的中位数，n 为参与的模块数。NRMSE 默认以参考 RMS 归一化，另列标准差和极差两种口径。
+- `overall.xlsx` 含中位数和明细两张表。`settings.json` 记录输入、参数和缺失的目录。10 个 .npy 模块齐全时有 90 条明细和 9 条汇总。
+
 ## 主要统计指标与评测口径
 
 - **参考精度与写回** 默认以 FP64 反量化并计算纯计算参考 `R = X_dq64 @ Y_dq64` 和端到端参考 `R0 = X64 @ Y64`。`--reference-dtype fp32` 可复现旧参考。`sim` 与 `rank_accum` 共用参考构造逻辑，`--writeback-format` 单独控制统计前的写回。
@@ -78,6 +97,7 @@ assert out.shape == (2, 3) and np.all(out == 64)
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 python3 h100_sim/test_issues_regression.py
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 python3 h100_sim/test_a6.py
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 python3 h100_sim/test_overall.py
 ```
 
 ### 2. 批量 `.npy` 数据多方案仿真与中文报表导出
