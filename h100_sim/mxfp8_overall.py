@@ -109,7 +109,13 @@ def main(argv=None):
         parser.error("--threads 必须为正数")
     if args.bf16_root is None and args.npy_root is None:
         args.npy_root = Path(__file__).resolve().parents[2] / "data_BF16"
-    root = (args.bf16_root or args.npy_root).resolve()
+    # The .npy loader interprets relative paths against its own module.
+    # CLI paths must instead be resolved relative to the caller's directory.
+    root = (args.bf16_root or args.npy_root).expanduser().resolve()
+    if args.bf16_root is not None:
+        args.bf16_root = root
+    else:
+        args.npy_root = root
     if not root.is_dir():
         parser.error(f"输入目录不存在 {root}")
     out = args.output_root or Path(tempfile.mkdtemp(prefix="mxfp8-overall-", dir="."))

@@ -1,6 +1,7 @@
 """Run with python3 h100_sim/test_overall.py."""
 import csv
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -41,7 +42,7 @@ class TestOverall(unittest.TestCase):
                     if name == "dA":
                         values[32:64] = 0.
                     np.save(root / module / (name + ".npy"), values)
-            args = ["--npy-root", str(root), "--output-root", str(out), "--threads", "2"]
+            args = ["--npy-root", os.path.relpath(root), "--output-root", str(out), "--threads", "2"]
             with patch.object(metrics, "build_magnitude_bins", side_effect=AssertionError), \
                  patch.object(metrics, "compute_unbiasedness_stats", side_effect=AssertionError), \
                  patch.object(overall, "_simulate_for_scheme", wraps=overall._simulate_for_scheme) as run:
