@@ -2,7 +2,7 @@
 """Exact integer alignment and FP22 (E8M13) / FP32 (E8M23) rounding.
 
 An FP32 is an exact container for FP22 values (lowest 10 fraction bits are zero)
-and directly stores FP32 accumulator values for A5 / B200 schemes.
+and directly stores FP32 accumulator values for A5 / A6 / B200 schemes.
 All rounding happens in integers before creating the container.
 """
 from __future__ import annotations

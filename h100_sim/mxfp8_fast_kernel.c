@@ -6,7 +6,8 @@
  *   2. deepseek_v3_fp8 (128-tile intra FP22 + inter-tile IEEE-754 FP32)
  *   3. deepseek_v3_a5  (128-tile intra A5 3-stage FP32 + inter-tile IEEE-754 FP32)
  *   4. a5_mxfp8        (MXFP8 block32 + 3-stage intra/inter/C + FP32 RNE)
- *   5. b200_mxfp8      (MXFP8 block32 + unified32 + FP32 RNE/RZ)
+ *   5. a6_mxfp8        (E4M3 block32 + 8 groups of 4 + 4 sequential rounds + FP32 RNE)
+ *   6. b200_mxfp8      (MXFP8 block32 + unified32 + FP32 RNE/RZ)
  *
  * Designed for GCC 5.4+ with:
  *   gcc -std=c99 -O3 -fno-fast-math -ffp-contract=off -fopenmp -shared -fPIC
@@ -1186,6 +1187,94 @@ int sim_b200_c(
         if (ov) {
             overflow = 1;
         }
+    }
+    return overflow ? -1 : 0;
+}
+
+/* A6 uses raw S2P6 products and four sequential (two groups + prior) rounds.
+ * Even at P40 the S7 accumulator fits in int64. For exact stages se-24 is
+ * a common LSB for all E4M3 products, including normalized subnormals. */
+static inline uint32_t a6_block32_step(
+    const int8_t *am, const int8_t *ae, const int8_t *bm, const int8_t *be,
+    int se, uint32_t bits, int intra_f, int inter_f, int c_f, int c_rounding,
+    int zero_group, int bypass, int zero_c, int *ov, int *fb
+) {
+    const int exact_lsb = se - 24;
+    int64_t acc = 0;
+    int acc_e = 0, acc_lsb = exact_lsb;
+    for (int r = 0; r < 4; ++r) {
+        int common = (r && (acc || zero_group)) ? acc_e : ZERO_EXP;
+        int64_t groups[2] = {0, 0};
+        int lsb[2];
+        for (int g = 0; g < 2; ++g) {
+            int p[4], e[4], ge = ZERO_EXP;
+            for (int j = 0; j < 4; ++j) {
+                int k = 8*r + 4*g + j;
+                p[j] = am[k] * bm[k];
+                e[j] = ae[k] + be[k] + se;
+                if ((p[j] || zero_group) && e[j] > ge) ge = e[j];
+            }
+            if (ge == ZERO_EXP) ge = 0;
+            lsb[g] = intra_f < 0 ? exact_lsb : ge - intra_f;
+            for (int j = 0; j < 4; ++j)
+                groups[g] += shift_rz_i64(p[j], e[j] - 6 - lsb[g]);
+            if ((groups[g] || zero_group) && ge > common) common = ge;
+        }
+        if (common == ZERO_EXP) common = 0;
+        int grid = inter_f < 0 ? exact_lsb : common - inter_f;
+        acc = shift_rz_i64(acc, acc_lsb - grid)
+            + shift_rz_i64(groups[0], lsb[0] - grid)
+            + shift_rz_i64(groups[1], lsb[1] - grid);
+        acc_lsb = grid;
+        acc_e = common;
+    }
+    if (bypass && !acc) return bits;
+    if (c_f < 0 || c_rounding == 2)
+        return add_exact_c_i128(acc, acc_lsb, bits, 1, 0, ov, fb);
+
+    int64_t cm;
+    int ce, clsb;
+    decode_c_fp32(bits, &cm, &clsb, &ce);
+    int common = (acc || zero_c) ? acc_e : ZERO_EXP;
+    if ((cm || zero_c) && ce > common) common = ce;
+    if (common == ZERO_EXP) common = 0;
+    int grid = common - c_f;
+    int64_t ap = c_rounding ? (int64_t)shift_rne_i128(acc, acc_lsb - grid)
+                            : shift_rz_i64(acc, acc_lsb - grid);
+    int64_t ac = c_rounding ? (int64_t)shift_rne_i128(cm, clsb - grid)
+                            : shift_rz_i64(cm, clsb - grid);
+    return pack_fp_i64(ap + ac, grid, FP32_FRAC_BITS, FP32_MIN_LSB, FP32_MAX_CARRIER, 0, ov);
+}
+
+int sim_a6_c(
+    const int8_t *a_m, const int8_t *a_e, const int8_t *b_m_T, const int8_t *b_e_T,
+    const int16_t *a_sc_e, const int16_t *b_sc_e_T,
+    int64_t M, int64_t N, int64_t K, int intra_f, int inter_f, int c_f,
+    int c_rounding, int zero_group, int bypass, int zero_c, int num_threads,
+    uint32_t *out_bits, uint8_t *fallback
+) {
+    int64_t blocks = K / 32;
+    int overflow = 0;
+#ifdef _OPENMP
+    int nthreads = (num_threads > 0) ? num_threads : omp_get_max_threads();
+#pragma omp parallel for schedule(static) num_threads(nthreads) reduction(|:overflow)
+#else
+    (void)num_threads;
+#endif
+    for (int64_t idx = 0; idx < M*N; ++idx) {
+        int64_t m = idx / N, n = idx % N;
+        uint32_t bits = 0;
+        int ov = 0, fb = 0;
+        for (int64_t blk = 0; blk < blocks; ++blk) {
+            int64_t i = m*K + blk*32, j = n*K + blk*32;
+            int se = a_sc_e[m*blocks+blk] + b_sc_e_T[n*blocks+blk];
+            bits = a6_block32_step(a_m+i, a_e+i, b_m_T+j, b_e_T+j, se, bits,
+                intra_f, inter_f, c_f, c_rounding, zero_group, bypass, zero_c, &ov, &fb);
+            if (ov || fb) break;
+        }
+        out_bits[idx] = bits;
+        fallback[idx] = (uint8_t)fb;
+        overflow |= ov;
     }
     return overflow ? -1 : 0;
 }

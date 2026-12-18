@@ -471,7 +471,7 @@ class MetricContext:
                  bin_rms_ratio_edges=DEFAULT_RMS_RATIO_EDGES,
                  bin_reference=None,
                  bin_reference_kind=None,
-                 prebuilt_mag_bins=None):
+                 prebuilt_mag_bins=None, prepare_bins=True):
         self.case = case
         wb = canonical_writeback_format(writeback_format)
         self.writeback_format = wb
@@ -510,7 +510,10 @@ class MetricContext:
             self.ref_std = 0.0
         self.ref_range = float(ref_flat.max() - ref_flat.min())
 
-        if prebuilt_mag_bins is not None:
+        if not prepare_bins:
+            self.mag_bin_specs, self.mag_bin_indices = [], []
+            self.bin_reference_kind = "disabled"
+        elif prebuilt_mag_bins is not None:
             specs, indices = prebuilt_mag_bins
             total_indexed = sum(int(idx.size) for idx in indices)
             if total_indexed != self.reference.size:
@@ -635,8 +638,8 @@ class MetricContext:
             })
         return binned
 
-    def evaluate_report_metrics(self, output):
-        """计算 8 项报表核心指标 + 15 项无偏性与方向指标（与 evaluate() 同口径且逐 bit 一致）。"""
+    def evaluate_report_metrics(self, output, *, include_unbiasedness=True):
+        """报表核心误差指标，可选附加无偏性与方向统计。"""
         output = self._prepare_output(output)
         error = output - self.reference
         absolute = np.abs(error)
@@ -655,7 +658,8 @@ class MetricContext:
             "kl_bits": max(kl, 0.0),
         }
         result.update(self.nrmse_metrics(err_rmse))
-        result.update(compute_unbiasedness_stats(output, self.reference, rel_denominator=self.rel_denominator))
+        if include_unbiasedness:
+            result.update(compute_unbiasedness_stats(output, self.reference, rel_denominator=self.rel_denominator))
         return result
 
     def evaluate(self, output):

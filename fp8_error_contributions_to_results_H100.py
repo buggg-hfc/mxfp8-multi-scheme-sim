@@ -2,14 +2,15 @@
 # -*- coding: utf-8 -*-
 """将多方案 FP8 / MXFP8 误差归因表整理为结果 CSV 与多 Sheet Excel (.xlsx)，仅依赖 Python 标准库。
 
-兼容五套方案（以及旧版 H100 v5 源表）：
+兼容六套方案（以及旧版 H100 v5 源表）：
   - H100 Tensor FP8（Per-Tensor FP32 scale + FP22_E8M13）
   - DeepSeek-V3 Tile FP8（W:128x128, A/dA:1x128，FP32/E8M0 scale + tile 内 FP22 / tile 间 FP32）
   - DeepSeek-V3 Tile FP8-A5（W:128x128, A/dA:1x128，FP32/E8M0 scale + tile 内 A5 三级 FP32 / tile 间 FP32）
   - A5 MXFP8（Per-Block32 E8M0 + A5 三级微架构 + FP32）
+  - A6 MXFP8（E4M3FN + E8M0，4 项一组，4 轮顺序累加 + FP32）
   - B200 MXFP8（Per-Block32 E8M0 + 33 路统一对阶 + FP32）
 
-支持五类输出（含全局 8 项指标、按绝对值分段统计、跨方案 A5/GPU 对标误差比及各模块总表）：
+支持五类输出（含全局 8 项指标、按绝对值分段统计、跨方案 NPU/GPU 对标误差比及各模块总表）：
   1. error_contributions.csv / error_contributions_quant.csv
      -> 单表 results_H100.csv（17 列）/ results_H100_quant.csv（19 列）及合并表 results_H100_merged.csv（31 列）
   2. 同目录存在 error_binned_contributions.csv + error_binned_contributions_quant.csv 时：
@@ -37,11 +38,11 @@
 说明：
   - 误差指标（MAE/MERE/MARE/RMSE/NRMSE(RMS)/NRMSE(std)/NRMSE(极差)/KL）默认采用 "auto" 自适应科学计数法有效小数位：
     在各列内自动寻找能够区分全部不同数值的最小小数位 d，再多保留 AUTO_ERROR_EXTRA_DIGITS（默认 1）位余量。
-  - A5/GPU 对标误差比（最大相对误差比、平均相对误差比、均方根误差比）默认采用 "auto" 自适应显示精度：
+  - NPU/GPU 对标误差比（最大相对误差比、平均相对误差比、均方根误差比）默认采用 "auto" 自适应显示精度：
     在 [0.01, 1e6) 区间采用定点小数位（默认 4 位，极接近 1 时自动定位首个非零偏离位并多留 2 位有效数字，上限 12 位），
     小于 0.01（例如 DeepSeek-V3 A5 相对 DeepSeek-V3 FP22 的纯计算比值）或 >= 1e6 时自动切换科学计数法。
-  - 双配对规则（分母取同 Case 下对应 GPU 方案默认位宽行，按 A5 / max(GPU, RATIO_EPS) 计算，RATIO_EPS 默认 1e-30）：
-    * A5 端到端 MXFP8 候选行 ÷ B200 端到端 MXFP8 默认位宽行（如 P=25）
+  - 双配对规则（分母取同 Case 下对应 GPU 方案默认位宽行，按 NPU / max(GPU, RATIO_EPS) 计算，RATIO_EPS 默认 1e-30）：
+    * A5 或 A6 端到端 MXFP8 候选行 ÷ B200 端到端 MXFP8 默认位宽行（如 P=25）
     * DeepSeek-V3 分块 FP8-A5 候选行 ÷ 同 scale 格式的 DeepSeek-V3 分块 FP8 默认位宽行（如 P=13）
     其余方案与基线行均填 “/”。
   - Excel (.xlsx) 导出纯标准库实现（zipfile + OOXML），自动合并两行分组表头、冻结表头、自适应列宽并写入真实数值格式，
@@ -85,7 +86,7 @@ MASTER_BINNED_CSV_NAME = "results_all_modules_binned.csv"
 MASTER_SUMMARY_XLSX_NAME = "results_all_modules_summary.xlsx"
 WRITE_MERGED = True                # True：同目录同时存在普通表与 quant 表时，自动额外生成 31 列合并表。
 MERGED_ONLY = False                # True：同目录成对出现时仅输出合并表，不再单独输出两张分表。
-WRITE_CROSS_SCHEME = True          # True：同父目录下存在多个方案时，额外生成跨方案合并对比表（37 列，含 A5/GPU 对标误差比）。
+WRITE_CROSS_SCHEME = True          # True：同父目录下存在多个方案时，额外生成跨方案合并对比表（37 列，含 NPU/GPU 对标误差比）。
 WRITE_BINNED = True                # True：存在绝对值分段源表时，生成分段统计表及 Excel 分段 Sheet。
 WRITE_XLSX = True                  # True：同时导出多 Sheet Excel 工作簿（Sheet1 全局误差对比 + Sheet2 绝对值分段统计）。
 WRITE_MASTER_SUMMARY = True        # True：存在多个模块目录时，在公共父目录导出各模块汇总总表（CSV + 多 Sheet Excel）。
@@ -95,8 +96,8 @@ ERROR_DECIMALS: int | str = "auto"         # 普通表/合并表纯计算侧各�
 PERCENT_DECIMALS: int | str = 2            # 普通表/合并表纯计算侧占比小数位，例如 86.93%。
 QUANT_ERROR_DECIMALS: int | str = "auto"   # quant 表/合并表端到端侧各误差指标小数位。
 QUANT_PERCENT_DECIMALS: int | str = 4      # quant 表/合并表端到端侧占比小数位（默认 4 位）。
-RATIO_EPS = Decimal("1e-30")               # A5/GPU 对标误差比值（MARE比/MERE比/RMSE比）防除 0 下界。
-RATIO_DECIMALS: int | str = "auto"         # A5/GPU 对标误差比值小数位，默认自适应（4..12位）。
+RATIO_EPS = Decimal("1e-30")               # NPU/GPU 对标误差比值（MARE比/MERE比/RMSE比）防除 0 下界。
+RATIO_DECIMALS: int | str = "auto"         # NPU/GPU 对标误差比值小数位，默认自适应（4..12位）。
 AUTO_ERROR_MIN_DECIMALS = 2                # "auto" 时的最少小数位（至少保留 2 位，如 5.37E-05）。
 AUTO_ERROR_EXTRA_DIGITS = 1                # 找到最小可区分小数位 d 后额外多保留的余量位数（如第 6 位区分则留 7 位）。
 AUTO_ERROR_MAX_DECIMALS = 9                # "auto" 时的最大小数位上限。
@@ -107,7 +108,7 @@ AUTO_RATIO_EXTRA_DIGITS = 2                # 近 1 数值定位到首个非零�
 AUTO_RATIO_MAX_DECIMALS = 12
 
 TWO_HEADER_ROWS = True             # True：两行分组表头；False：单行唯一列名。
-USE_CHINESE_LABELS = True          # True：表格表头、方案、格式、缩放粒度与 A5 位宽均使用中文；False：使用原英文/简写标签。
+USE_CHINESE_LABELS = True          # True：表格表头、方案、格式、缩放粒度与三级位宽均使用中文；False：使用原英文/简写标签。
 ADD_BASELINE_ROW = True            # True：每个 case 首部增加基线行。
 ADD_QUANT_ONLY_BASELINE_ROW = True # True：quant 表与合并表在“无对阶截位(...)”之前额外增加“仅量化(FP32累加)”行。
 SORT_BY_WIDTH = True               # True：按对阶截位位宽升序排列；False：保持源表出现顺序。
@@ -135,6 +136,7 @@ SCHEME_ORDER = (
     "deepseek_v3_a5_fp32",
     "deepseek_v3_a5_e8m0",
     "a5_mxfp8",
+    "a6_mxfp8",
     "b200_mxfp8",
 )
 SCHEME_LABELS_ZH = {
@@ -146,6 +148,7 @@ SCHEME_LABELS_ZH = {
     "deepseek_v3_a5_fp32": "DeepSeek-V3 分块 FP8-A5（FP32缩放）",
     "deepseek_v3_a5_e8m0": "DeepSeek-V3 分块 FP8-A5（E8M0缩放）",
     "a5_mxfp8": "A5 端到端 MXFP8",
+    "a6_mxfp8": "A6 端到端 MXFP8",
     "b200_mxfp8": "B200 端到端 MXFP8",
 }
 SCHEME_LABELS_EN = {
@@ -157,10 +160,12 @@ SCHEME_LABELS_EN = {
     "deepseek_v3_a5_fp32": "DeepSeek-V3 Tile FP8 A5 (FP32)",
     "deepseek_v3_a5_e8m0": "DeepSeek-V3 Tile FP8 A5 (E8M0)",
     "a5_mxfp8": "A5 MXFP8",
+    "a6_mxfp8": "A6 MXFP8",
     "b200_mxfp8": "B200 MXFP8",
 }
 RATIO_REF_VARIANTS = {
     "a5_mxfp8": ("b200_mxfp8",),
+    "a6_mxfp8": ("b200_mxfp8",),
     "deepseek_v3_a5_fp32": ("deepseek_v3_fp8_fp32",),
     "deepseek_v3_a5_e8m0": ("deepseek_v3_fp8_e8m0",),
     "deepseek_v3_a5": ("deepseek_v3_fp8_fp32", "deepseek_v3_fp8"),
@@ -376,7 +381,7 @@ def parse_single_width(value, description: str) -> WidthKey:
     result = parse_number(token, description=description)
     assert result is not None
     if result != result.to_integral_value() or result < 0:
-        raise ValueError(f"{description} 必须为非负整数、A5 组合位宽 (如 I18_G23_C23) 或空值：{value!r}")
+        raise ValueError(f"{description} 必须为非负整数、三级组合位宽 (如 I18_G23_C23) 或空值：{value!r}")
     return int(result)
 
 
@@ -445,6 +450,8 @@ def infer_case_meta(row: dict[str, str], case: str) -> CaseMeta:
         scheme = raw_scheme
     elif "deepseek" in scaling_mode:
         scheme = "deepseek_v3_a5" if "a5" in alignment_mode else "deepseek_v3_fp8"
+    elif "a6" in alignment_mode:
+        scheme = "a6_mxfp8"
     elif "a5" in alignment_mode:
         scheme = "a5_mxfp8"
     elif "mxfp8" in scaling_mode:
@@ -475,6 +482,9 @@ def infer_case_meta(row: dict[str, str], case: str) -> CaseMeta:
     elif scheme == "a5_mxfp8":
         format_label_zh = f"MXFP8({fp8_fmt}) + A5三级/FP32累加"
         format_label_en = raw_format_label or f"MXFP8({fp8_fmt}) + FP32 (A5)"
+    elif scheme == "a6_mxfp8":
+        format_label_zh = f"MXFP8({fp8_fmt}) + A6四轮/{acc_fmt}累加"
+        format_label_en = raw_format_label or f"MXFP8({fp8_fmt}) + {acc_fmt} (A6)"
     elif scheme == "b200_mxfp8":
         format_label_zh = f"MXFP8({fp8_fmt}) + B200统一对阶/FP32累加"
         format_label_en = raw_format_label or f"MXFP8({fp8_fmt}) + FP32 (B200)"
@@ -488,7 +498,7 @@ def infer_case_meta(row: dict[str, str], case: str) -> CaseMeta:
     if scheme == "h100_tensor_fp8":
         scale_gran_zh = "整张量（FP32）"
         scale_gran_en = raw_scale_label or "Per-Tensor (FP32)"
-    elif scheme in ("a5_mxfp8", "b200_mxfp8"):
+    elif scheme in ("a5_mxfp8", "a6_mxfp8", "b200_mxfp8"):
         scale_gran_zh = "每32项分块（E8M0）"
         scale_gran_en = raw_scale_label or "Per-Block32 (E8M0)"
     elif scheme in ("deepseek_v3_fp8", "deepseek_v3_a5"):
@@ -1037,11 +1047,11 @@ def _extra_metric_headers(chinese: bool) -> list[str]:
 def _ratio_metric_headers(chinese: bool, *, single_header: bool = False) -> list[str]:
     if chinese:
         if single_header:
-            return ["最大相对误差比(A5/GPU)", "平均相对误差比(A5/GPU)", "均方根误差比(A5/GPU)"]
+            return ["最大相对误差比(NPU/GPU)", "平均相对误差比(NPU/GPU)", "均方根误差比(NPU/GPU)"]
         return ["最大相对误差比", "平均相对误差比", "均方根误差比"]
     if single_header:
-        return ["MARE_ratio(A5/GPU)", "MERE_ratio(A5/GPU)", "RMSE_ratio(A5/GPU)"]
-    return ["MARE比(A5/GPU)", "MERE比(A5/GPU)", "RMSE比(A5/GPU)"]
+        return ["MARE_ratio(NPU/GPU)", "MERE_ratio(NPU/GPU)", "RMSE_ratio(NPU/GPU)"]
+    return ["MARE比(NPU/GPU)", "MERE比(NPU/GPU)", "RMSE比(NPU/GPU)"]
 
 
 def build_headers(
@@ -1097,13 +1107,13 @@ def build_merged_headers(
         if include_module:
             lead = ["模块", *lead]
         err_col, rel_col = "平均绝对误差(MAE)", "平均相对误差(MERE)"
-        pure_ratio_group, e2e_ratio_group = "纯计算-对标误差比(A5/GPU)", "端到端-对标误差比(A5/GPU)"
+        pure_ratio_group, e2e_ratio_group = "纯计算-对标误差比(NPU/GPU)", "端到端-对标误差比(NPU/GPU)"
     else:
         lead = ["Case", "方案", "格式", "Scale粒度", "对阶截位位宽"]
         if include_module:
             lead = ["Module", *lead]
         err_col, rel_col = "err_mean", "rel_mean"
-        pure_ratio_group, e2e_ratio_group = "纯计算-A5/GPU比值", "端到端-A5/GPU比值"
+        pure_ratio_group, e2e_ratio_group = "纯计算-NPU/GPU比值", "端到端-NPU/GPU比值"
     if two_header_rows:
         std_pad = [""] * len(std_labels)
         quant_pad = [""] * len(quant_labels)
@@ -1334,7 +1344,7 @@ def _extract_ratio_default_refs(
     dict[str, dict[str, dict[str, Decimal | None]]],
     dict[str, dict[str, dict[str, Decimal | None]]],
 ]:
-    """提取跨方案表中各方案默认位宽的纯计算与端到端 MARE/MERE/RMSE 值，用作 A5/GPU 对标比值分母。"""
+    """提取跨方案表中各方案默认位宽的纯计算与端到端 MARE/MERE/RMSE 值，用作 NPU/GPU 对标比值分母。"""
     pure_by_variant: dict[str, dict[str, dict[str, Decimal | None]]] = {}
     e2e_by_variant: dict[str, dict[str, dict[str, Decimal | None]]] = {}
     unverified = _validate_cross_scheme_inputs(ordered_pairs)
@@ -2102,7 +2112,7 @@ def build_binned_merged_headers(
         err_col, rel_col = "平均绝对误差(MAE)", "平均相对误差(MERE)"
         g_mae_col, g_mere_col = "占全局MAE比", "占全局MERE比"
         extra_cols = ["最大相对误差(MARE)", "均方根误差(RMSE)"]
-        pure_ratio_group, e2e_ratio_group = "纯计算-对标误差比(A5/GPU)", "端到端-对标误差比(A5/GPU)"
+        pure_ratio_group, e2e_ratio_group = "纯计算-对标误差比(NPU/GPU)", "端到端-对标误差比(NPU/GPU)"
     else:
         lead = ["Case", "MagBin", "方案", "格式", "Scale粒度", "对阶截位位宽"]
         if include_module:
@@ -2112,7 +2122,7 @@ def build_binned_merged_headers(
         err_col, rel_col = "err_mean", "rel_mean"
         g_mae_col, g_mere_col = "GlobalMAE%", "GlobalMERE%"
         extra_cols = ["MARE(rel_max)", "RMSE(err_rmse)"]
-        pure_ratio_group, e2e_ratio_group = "纯计算-A5/GPU比值", "端到端-A5/GPU比值"
+        pure_ratio_group, e2e_ratio_group = "纯计算-NPU/GPU比值", "端到端-NPU/GPU比值"
 
     if two_header_rows:
         info_pad = [""] * (len(info_cols) - 1)
@@ -3445,11 +3455,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--ratio-eps", type=str, default=None,
-        help="覆盖 A5/GPU 对标误差比值防除 0 下界 err（默认 1e-30）",
+        help="覆盖 NPU/GPU 对标误差比值防除 0 下界 err（默认 1e-30）",
     )
     parser.add_argument(
         "--ratio-decimals", type=str, default=None,
-        help="覆盖 A5/GPU 对标误差比值小数位：填 'auto'（默认自适应）或非负整数",
+        help="覆盖 NPU/GPU 对标误差比值小数位：填 'auto'（默认自适应）或非负整数",
     )
     parser.add_argument("--auto-extra-digits", type=int, default=None, help="自适应小数位额外保留的余量位数（默认 1）")
     parser.add_argument("--auto-max-decimals", type=int, default=None, help="自适应小数位上限（默认 9）")

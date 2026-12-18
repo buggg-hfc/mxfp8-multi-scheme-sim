@@ -2,14 +2,15 @@
 # -*- coding: utf-8 -*-
 """v6 多方案统一仿真 PyCharm 入口：修改顶部参数后 Run/Debug。
 
-支持五套端到端方案（默认全部启用，且各方案默认只跑原始位宽，所有尾块统一补 0）：
+支持六套端到端方案（默认全部启用，且各方案默认只跑原始位宽，所有尾块统一补 0）：
   1. h100_tensor_fp8 : 原方案，Per-Tensor FP8 + H100 33 路统一对阶 + FP22(E8M13)（默认 P=13）
   2. deepseek_v3_fp8 : DeepSeek-V3 Tile FP8（W:128x128, A/dA:1x128，默认 FP32 scale 可切 E8M0；
                        128-tile 内 H100 FP22 累加 4 轮，tile 间标准 FP32 累加，默认 P=13）
   3. deepseek_v3_a5  : DeepSeek-V3 Tile FP8（A5 架构）：量化与分块完全同 DeepSeek-V3（默认 FP32 scale 可切 E8M0），
                        128-tile 内改用 A5 三级微架构 FP32 累加 4 轮，tile 间标准 FP32 累加，默认 (18, 23, 23)
   4. a5_mxfp8        : 端到端 A5 MXFP8（Block32 E8M0 + 三级微架构 + FP32，默认 (18, 23, 23)）
-  5. b200_mxfp8      : 端到端 B200 MXFP8（Block32 E8M0 + 33 路统一对阶 + FP32，默认 P=25）
+  5. a6_mxfp8        : A6 MXFP8（Block32 E8M0，4 项一组，4 轮顺序累加，默认 (16, 24, 27)）
+  6. b200_mxfp8      : 端到端 B200 MXFP8（Block32 E8M0 + 33 路统一对阶 + FP32，默认 P=25）
 """
 from __future__ import annotations
 
@@ -29,17 +30,36 @@ ENABLED_SCHEMES = (
     "deepseek_v3_fp8",
     "deepseek_v3_a5",
     "a5_mxfp8",
+    "a6_mxfp8",
     "b200_mxfp8",
 )
 
 # 各方案待测位宽：默认仅跑各自原始位宽；第一项作为默认位宽，填多项即自动做多点 sweep。
 #   - h100_tensor_fp8 / deepseek_v3_fp8 / b200_mxfp8: 填写整数 P（0..40）或 None（精确对阶）的元组
-#   - deepseek_v3_a5 / a5_mxfp8: 填写 (intra_frac_bits, inter_frac_bits, c_align_frac_bits) 三元组的元组
+#   - deepseek_v3_a5 / a5_mxfp8 / a6_mxfp8: 填写 (intra_frac_bits, inter_frac_bits, c_align_frac_bits) 三元组的元组
+A6_RANDOM_JOINT = ((16, 24, 27), (18, 26, 29), (20, 28, 31))
+A6_NPY_JOINT = ((16, 24, 27), (22, 24, 27), (23, 24, 27))
+
+
+def a6_sweep_widths(*, npy=False):
+    """原 A6 的单级扫描，固定其余两级为默认值，按三元组去重。"""
+    default = A6_RANDOM_JOINT[0]
+    widths = (
+        (12, 14, 16, 18, 20, 24, 28) if npy else (12, 14, 16, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28),
+        (16, 20, 22, 24, 26, 28, 32),
+        (19, 23, 25, 27, 29, 31, 35),
+    )
+    return tuple(dict.fromkeys([default] + [
+        default[:i] + (width,) + default[i+1:] for i, axis in enumerate(widths) for width in axis
+    ]))
+
+
 SCHEME_WIDTH_CONFIG = {
     "h100_tensor_fp8": (13,),              # 如需扫描可改为 (13, 15, 17, 19, 21, 23, 25, 27)
     "deepseek_v3_fp8": (13,),              # 如需自定义例如只跑 15 可改为 (15,)
     "deepseek_v3_a5":  ((18, 23, 23),),    # DeepSeek-V3 分块 FP8 跑 A5 三级微架构
     "a5_mxfp8":        ((18, 23, 23),),    # 如需对比多组可改为 ((18, 23, 23), (22, 23, 26), (22, 23, 27))
+    "a6_mxfp8":        ((16, 24, 27),),    # 也可填 A6_RANDOM_JOINT / A6_NPY_JOINT / a6_sweep_widths()
     "b200_mxfp8":      (25,),              # 如需扫描可改为 (13, 17, 21, 23, 25, 27)
 }
 
@@ -64,7 +84,7 @@ PRINT_DEBUG_ROUNDS = True         # 选定块的统一累加/舍入详情
 CHECK_DEBUG_WITH_BATCH = True
 
 # ============================================================
-# 3. 各方案微架构与量化参数（已按原版 H100 / DeepSeek-V3 / A5 / B200 口径对齐）
+# 3. 各方案微架构与量化参数（已按原版 H100 / DeepSeek-V3 / A5 / A6 / B200 口径对齐）
 # ============================================================
 # H100 / DeepSeek-V3 / DeepSeek-V3 A5 共享的 FP8 格式与 FP22 累加器参数
 FP22_ROUNDING = "rne"             # 待测方案加 C 后转 FP22："rne" 最近偶数或 "rz" 向零；精确对阶基线与待测方案保持同舍入
@@ -81,7 +101,7 @@ INCLUDE_ZERO_IN_C_ALIGNMENT = False    # 旧 C=0 是否以 E=0 参与选阶
 DEEPSEEK_V3_SCALE_FORMAT = "fp32"
 DEEPSEEK_V3_TILE_K = 128               # tile 内 K 长度（4 个 32 项块，须为 32 的倍数）
 
-# A5 MXFP8 与 B200 MXFP8 的 FP8 元素格式（标准 MXFP8 为 E4M3FN）
+# A5、A6 与 B200 MXFP8 的 FP8 元素格式（标准 MXFP8 为 E4M3FN）
 MXFP8_CASE_FP8_FORMATS = {
     "A*W": "e4m3",
     "W*dA": "e4m3",
@@ -99,6 +119,12 @@ A5_ZERO_PARTICIPATES_IN_GROUP_ALIGNMENT = True
 A5_BYPASS_C_WHEN_PARTIAL_ZERO = True
 A5_INCLUDE_ZERO_IN_C_ALIGNMENT = False
 
+# A6 两个旧实验入口的实际配置。组内与四轮选阶共用一个零值开关。
+A6_C_ROUNDING = "align_rtz_then_rne"
+A6_ZERO_PARTICIPATES_IN_GROUP_ALIGNMENT = True
+A6_BYPASS_C_WHEN_PARTIAL_ZERO = True
+A6_INCLUDE_ZERO_IN_C_ALIGNMENT = False
+
 # B200 MXFP8 微架构开关（与 B200 原脚本默认值一致）
 B200_FP32_ROUNDING = "rne"             # "rne" 或 "rz"；精确对阶基线与待测方案保持同舍入
 B200_ZERO_PARTICIPATES_IN_ALIGNMENT = True
@@ -113,8 +139,8 @@ ULP_FORMAT = "bf16"               # bf16 / fp32（仅规定 ULP 间隔，不隐�
 WRITEBACK_FORMAT = "none"         # none / fp32 / bf16（直接 RNE）/ fp32_then_bf16
 B200_ZERO_DIAGNOSTICS = False     # 额外逐块回放，仅在诊断异常样本时开启
 REFERENCE_DTYPE = "fp64"          # "fp64"（默认高精度参考）或 "fp32"（旧复现口径）
-RATIO_EPS = 1e-30                 # A5/GPU 对标误差比值（MARE比/MERE比/RMSE比）防除 0 下界
-# 统一按原始未量化高精度真值 |R0| 分段统计（纯计算与端到端共享同一批分段元素，保证五套方案公平对标）：
+RATIO_EPS = 1e-30                 # NPU/GPU 对标误差比值（MARE比/MERE比/RMSE比）防除 0 下界
+# 统一按原始未量化高精度真值 |R0| 分段统计（纯计算与端到端共享同一批分段元素，保证六套方案公平对标）：
 #   - "quantile"  （方式 C，默认）：按 |R0| 分位数分段，突出小值尾部
 #   - "rms_ratio" （方式 A）      ：按 |R0| / RMS(R0) 比例分段（=0 与各数量级区间）
 BIN_MODE = "quantile"
@@ -141,7 +167,7 @@ def _normalize_scalar_widths(spec, scheme):
     return widths
 
 
-def _normalize_a5_candidates(spec, scheme="a5_mxfp8"):
+def _normalize_three_stage_candidates(spec, scheme="a5_mxfp8"):
     if isinstance(spec, (tuple, list)) and len(spec) == 3 and all(
         v is None or (isinstance(v, int) and not isinstance(v, bool)) for v in spec
     ):
@@ -206,7 +232,7 @@ def _build_arch_and_widths(scheme, *, scale_format=None, zero_block_scale_mode=N
             else _normalize_deepseek_scale_formats(scale_format)[0]
         )
         width_spec = SCHEME_WIDTH_CONFIG.get(f"deepseek_v3_a5_{sfmt}", SCHEME_WIDTH_CONFIG[scheme])
-        candidates = _normalize_a5_candidates(width_spec, scheme)
+        candidates = _normalize_three_stage_candidates(width_spec, scheme)
         intra, inter, c_align = candidates[0]
         arch = default_arch_config(
             scheme,
@@ -227,7 +253,7 @@ def _build_arch_and_widths(scheme, *, scale_format=None, zero_block_scale_mode=N
         return arch, (), candidates, dict(CASE_FP8_FORMATS)
 
     if scheme == "a5_mxfp8":
-        candidates = _normalize_a5_candidates(SCHEME_WIDTH_CONFIG[scheme], scheme)
+        candidates = _normalize_three_stage_candidates(SCHEME_WIDTH_CONFIG[scheme], scheme)
         intra, inter, c_align = candidates[0]
         arch = default_arch_config(
             scheme,
@@ -246,7 +272,21 @@ def _build_arch_and_widths(scheme, *, scale_format=None, zero_block_scale_mode=N
         )
         return arch, (), candidates, dict(MXFP8_CASE_FP8_FORMATS)
 
-    # b200_mxfp8
+    if scheme == "a6_mxfp8":
+        candidates = _normalize_three_stage_candidates(SCHEME_WIDTH_CONFIG[scheme], scheme)
+        intra, inter, c_align = candidates[0]
+        arch = default_arch_config(
+            scheme, zero_block_scale_mode=zmode,
+            intra_frac_bits=intra, inter_frac_bits=inter, c_align_frac_bits=c_align,
+            c_rounding=A6_C_ROUNDING,
+            zero_participates_in_group_alignment=A6_ZERO_PARTICIPATES_IN_GROUP_ALIGNMENT,
+            bypass_c_when_partial_zero=A6_BYPASS_C_WHEN_PARTIAL_ZERO,
+            include_zero_in_c_alignment=A6_INCLUDE_ZERO_IN_C_ALIGNMENT,
+        )
+        return arch, (), candidates, dict(MXFP8_CASE_FP8_FORMATS)
+
+    if scheme != "b200_mxfp8":
+        raise ValueError(f"方案 {scheme!r} 缺少架构与位宽配置")
     widths = _normalize_scalar_widths(SCHEME_WIDTH_CONFIG[scheme], scheme)
     arch = default_arch_config(
         scheme,
@@ -276,14 +316,16 @@ def build_config(scheme=None, *, scale_format=None, input_k=None, file_inputs=Fa
         M, K = (DEBUG_M, DEBUG_K) if debug else (FULL_M, FULL_K)
         seed, data_overrides = SEED, DATA_OVERRIDES
     effective_threads = max(1, int(os.cpu_count() or 8)) if CPU_THREADS is None else CPU_THREADS
-    arch, sweep_bits, a5_candidates, case_fp8_formats = _build_arch_and_widths(
+    arch, sweep_bits, triples, case_fp8_formats = _build_arch_and_widths(
         scheme, scale_format=scale_format, zero_block_scale_mode=zero_block_scale_mode
     )
     return ExperimentConfig(
         mode=RUN_MODE, M=M, K=K, seed=seed, cpu_threads=effective_threads, cases=tuple(cases),
         architecture=arch,
         case_fp8_formats=case_fp8_formats,
-        full_bit_sweep=FULL_BIT_SWEEP, sweep_bits=sweep_bits, a5_candidates=a5_candidates,
+        full_bit_sweep=FULL_BIT_SWEEP, sweep_bits=sweep_bits,
+        a5_candidates=triples if scheme != "a6_mxfp8" else (),
+        a6_candidates=triples if scheme == "a6_mxfp8" else (),
         mae_margin=MAE_MARGIN, ulp_format=ULP_FORMAT,
         reference_dtype=REFERENCE_DTYPE if reference_dtype is None else reference_dtype,
         writeback_format=WRITEBACK_FORMAT if writeback_format is None else writeback_format,
@@ -333,7 +375,7 @@ def _safe_ratio(numerator, denominator, eps):
 
 
 def _extract_scheme_references(scheme_results):
-    """提取各方案默认位宽的纯计算与端到端 MARE/MERE/RMSE 参考值，用于 A5/GPU 双配对比值。"""
+    """提取各方案默认位宽的纯计算与端到端 MARE/MERE/RMSE 参考值，用于 NPU/GPU 双配对比值。"""
     def _pick(rows):
         picked = {}
         for r in rows:
@@ -356,9 +398,9 @@ def _extract_scheme_references(scheme_results):
 
 
 def _resolve_ratio_reference(run_key, meta, scheme_refs):
-    """配对规则：a5_mxfp8 -> b200_mxfp8；deepseek_v3_a5_{sfmt} -> deepseek_v3_fp8_{sfmt}。"""
+    """配对规则：a5_mxfp8 / a6_mxfp8 -> b200_mxfp8；deepseek_v3_a5_{sfmt} -> deepseek_v3_fp8_{sfmt}。"""
     scheme = meta.get("scheme") or run_key
-    if scheme == "a5_mxfp8" or run_key == "a5_mxfp8":
+    if scheme in ("a5_mxfp8", "a6_mxfp8"):
         candidates = ("b200_mxfp8",)
     elif scheme == "deepseek_v3_a5" or str(run_key).startswith("deepseek_v3_a5"):
         sfmt = meta.get("scale_format") or ""
@@ -373,7 +415,7 @@ def _resolve_ratio_reference(run_key, meta, scheme_refs):
 
 
 def write_scheme_comparison(scheme_results, output_file, *, ratio_eps=None):
-    """汇总同一批输入下多套方案的纯计算与端到端关键指标（含 A5/GPU 对标误差比），便于跨方案对比。"""
+    """汇总同一批输入下多套方案的纯计算与端到端关键指标（含 NPU/GPU 对标误差比），便于跨方案对比。"""
     eps = RATIO_EPS if ratio_eps is None else float(ratio_eps)
     if eps <= 0:
         raise ValueError(f"ratio_eps 必须为正数，实际为 {eps!r}")
@@ -425,6 +467,8 @@ def write_scheme_comparison(scheme_results, output_file, *, ratio_eps=None):
             qkl = quant_index.get((case, width, "kl_bits"), {})
             meta = se or qe
             ref_key, pure_ref, e2e_ref = _resolve_ratio_reference(run_key, meta, scheme_refs)
+            # 保留原 A5 CSV 列名，A6 比值独立输出，避免混入旧版 A5 汇总脚本。
+            ratio_arch = "a6" if meta.get("scheme", run_key) == "a6_mxfp8" else "a5"
             rows.append({
                 "case": case,
                 "scheme": run_key,
@@ -460,13 +504,13 @@ def write_scheme_comparison(scheme_results, output_file, *, ratio_eps=None):
                 "pure_baseline_nrmse_range": sn_rng.get("baseline_contribution"),
                 "pure_kl_bits": skl.get("combined"),
                 "pure_baseline_kl_bits": skl.get("baseline_contribution"),
-                "pure_mare_ratio_a5_vs_gpu": (
+                f"pure_mare_ratio_{ratio_arch}_vs_gpu": (
                     _safe_ratio(smax.get("combined"), pure_ref.get((case, "rel_max")), eps) if pure_ref else None
                 ),
-                "pure_mere_ratio_a5_vs_gpu": (
+                f"pure_mere_ratio_{ratio_arch}_vs_gpu": (
                     _safe_ratio(sr.get("combined"), pure_ref.get((case, "rel_mean")), eps) if pure_ref else None
                 ),
-                "pure_rmse_ratio_a5_vs_gpu": (
+                f"pure_rmse_ratio_{ratio_arch}_vs_gpu": (
                     _safe_ratio(srmse.get("combined"), pure_ref.get((case, "err_rmse")), eps) if pure_ref else None
                 ),
                 "e2e_err_mean": qe.get("combined"),
@@ -499,13 +543,13 @@ def write_scheme_comparison(scheme_results, output_file, *, ratio_eps=None):
                 "e2e_kl_bits": qkl.get("combined"),
                 "e2e_quant_kl_bits": qkl.get("quant_metric"),
                 "e2e_baseline_kl_bits": qkl.get("baseline_total_metric"),
-                "e2e_mare_ratio_a5_vs_gpu": (
+                f"e2e_mare_ratio_{ratio_arch}_vs_gpu": (
                     _safe_ratio(qmax.get("combined"), e2e_ref.get((case, "rel_max")), eps) if e2e_ref else None
                 ),
-                "e2e_mere_ratio_a5_vs_gpu": (
+                f"e2e_mere_ratio_{ratio_arch}_vs_gpu": (
                     _safe_ratio(qr.get("combined"), e2e_ref.get((case, "rel_mean")), eps) if e2e_ref else None
                 ),
-                "e2e_rmse_ratio_a5_vs_gpu": (
+                f"e2e_rmse_ratio_{ratio_arch}_vs_gpu": (
                     _safe_ratio(qrmse.get("combined"), e2e_ref.get((case, "err_rmse")), eps) if e2e_ref else None
                 ),
                 "output_dir": str(res.get("output_dir", "")),

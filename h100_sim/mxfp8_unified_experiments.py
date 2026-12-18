@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""v6: 统一多方案实验编排（H100 Tensor FP8 / DeepSeek-V3 Tile FP8 / DeepSeek-V3 A5 / A5 MXFP8 / B200 MXFP8）。
+"""v6: 统一多方案实验编排（H100 Tensor FP8 / DeepSeek-V3 Tile FP8 / DeepSeek-V3 A5 / A5 MXFP8 / A6 MXFP8 / B200 MXFP8）。
 
-所有尾块采用补 0 对齐（H100 / A5 / B200 按 32 补齐 K；DeepSeek-V3 及 DeepSeek-V3 A5 按 128 补齐 K 及边缘 M/N，算指标前裁回原 M/N）。
-五套方案统一输出纯计算归因表 error_contributions.csv（vs 反量化真值 R）与
+所有尾块采用补 0 对齐（H100 / A5 / A6 / B200 按 32 补齐 K；DeepSeek-V3 及 DeepSeek-V3 A5 按 128 补齐 K 及边缘 M/N，算指标前裁回原 M/N）。
+六套方案统一输出纯计算归因表 error_contributions.csv（vs 反量化真值 R）与
 端到端归因表 error_contributions_quant.csv（vs 公共未量化真值 R0）。
 """
 from __future__ import annotations
@@ -49,9 +49,10 @@ from mxfp8_unified_arch_sim import (
     BLOCK_K,
     ArchConfig,
     default_h100_config,
-    format_a5_width_label,
+    MXFP8_SCHEMES, THREE_STAGE_SCHEMES, _check_a6,
     scheme_display_info,
     simulate_a5_matmul,
+    simulate_a6_matmul,
     simulate_b200_matmul,
     simulate_deepseek_v3_a5_matmul,
     simulate_deepseek_v3_matmul,
@@ -60,6 +61,7 @@ from mxfp8_unified_arch_sim import (
 from mxfp8_unified_debug import (
     diagnose_b200_zero_alignment,
     simulate_one_a5_output,
+    simulate_one_a6_output,
     simulate_one_b200_output,
     simulate_one_deepseek_v3_a5_output,
     simulate_one_deepseek_v3_output,
@@ -105,6 +107,11 @@ class ExperimentConfig:
     check_debug_with_batch: bool = True
     writeback_format: str = "none"
     b200_zero_diagnostics: bool = False
+    a6_candidates: tuple = ()
+
+    @property
+    def three_stage_candidates(self):
+        return self.a6_candidates if self.architecture.scheme == "a6_mxfp8" else self.a5_candidates
 
     def __post_init__(self):
         if (self.mode not in ("debug", "full")
@@ -117,6 +124,8 @@ class ExperimentConfig:
             if case not in self.case_fp8_formats:
                 raise ValueError(f"Missing FP8 format for {case}")
             canonical_fp8_format(self.case_fp8_formats[case])
+            if self.architecture.scheme == "a6_mxfp8":
+                _check_a6(self.architecture, self.case_fp8_formats[case])
         if self.cpu_threads <= 0 or not np.isfinite(self.mae_margin) or self.mae_margin < 0:
             raise ValueError("CPU_THREADS>0，MAE_MARGIN 为有限非负数")
         if self.ulp_format not in ("bf16", "fp32"):
@@ -126,13 +135,13 @@ class ExperimentConfig:
         object.__setattr__(self, "reference_dtype", ref_dt)
         validate_bin_config(self.bin_mode, self.bin_quantile_edges, self.bin_rms_ratio_edges)
         if self.full_bit_sweep:
-            if self.architecture.scheme in ("a5_mxfp8", "deepseek_v3_a5"):
-                for cand in self.a5_candidates:
+            if self.architecture.scheme in THREE_STAGE_SCHEMES:
+                for cand in self.three_stage_candidates:
                     if not isinstance(cand, tuple) or len(cand) != 3:
-                        raise ValueError(f"a5_candidates 须为 (intra, inter, c) 三元组，实际为 {cand!r}")
+                        raise ValueError(f"三级位宽候选须为 (intra, inter, c) 三元组，实际为 {cand!r}")
                     for bit in cand:
                         if bit is not None and (isinstance(bit, bool) or not isinstance(bit, int) or not 0 <= bit <= 40):
-                            raise ValueError(f"A5 位宽须为 None 或 0..40 整数，实际为 {bit!r}")
+                            raise ValueError(f"三级位宽须为 None 或 0..40 整数，实际为 {bit!r}")
             else:
                 if not self.sweep_bits or any(
                     P is not None and (isinstance(P, bool) or not isinstance(P, int) or not 0 <= P <= 40)
@@ -174,7 +183,7 @@ def _baseline_architecture_for(arch: ArchConfig) -> tuple[ArchConfig, str, str]:
             f"all_alignment_exact_tile{arch.tile_k}_a5_fp32_rne_fp32_inter",
             "rne",
         )
-    if arch.scheme == "a5_mxfp8":
+    if arch.scheme in ("a5_mxfp8", "a6_mxfp8"):
         return (
             replace(
                 arch,
@@ -243,7 +252,7 @@ def error_contribution_rows(metadata, width_label, metrics, baseline_metrics, *,
             "inter_frac_bits": arch.inter_frac_bits,
             "c_align_frac_bits": arch.c_align_frac_bits,
         }
-        if arch.scheme in ("a5_mxfp8", "deepseek_v3_a5")
+        if arch.scheme in THREE_STAGE_SCHEMES
         else {"align_frac_bits": width_label, "P": width_label}
     )
     rows = []
@@ -296,7 +305,7 @@ def error_contribution_quant_rows(metadata, width_label, metrics, baseline_metri
             "inter_frac_bits": arch.inter_frac_bits,
             "c_align_frac_bits": arch.c_align_frac_bits,
         }
-        if arch.scheme in ("a5_mxfp8", "deepseek_v3_a5")
+        if arch.scheme in THREE_STAGE_SCHEMES
         else {"align_frac_bits": width_label, "P": width_label}
     )
     rows = []
@@ -357,7 +366,7 @@ def error_binned_contribution_rows(metadata, width_label, binned_metrics, baseli
             "inter_frac_bits": arch.inter_frac_bits,
             "c_align_frac_bits": arch.c_align_frac_bits,
         }
-        if arch.scheme in ("a5_mxfp8", "deepseek_v3_a5")
+        if arch.scheme in THREE_STAGE_SCHEMES
         else {"align_frac_bits": width_label, "P": width_label}
     )
     rows = []
@@ -415,7 +424,7 @@ def error_binned_contribution_quant_rows(metadata, width_label, binned_metrics, 
             "inter_frac_bits": arch.inter_frac_bits,
             "c_align_frac_bits": arch.c_align_frac_bits,
         }
-        if arch.scheme in ("a5_mxfp8", "deepseek_v3_a5")
+        if arch.scheme in THREE_STAGE_SCHEMES
         else {"align_frac_bits": width_label, "P": width_label}
     )
     rows = []
@@ -499,7 +508,7 @@ def architecture_metadata(arch):
         "zero_block_scale_mode": arch.zero_block_scale_mode,
         "group_alignment": arch.group_alignment,
         "c_rounding": arch.c_rounding,
-        "c_base_exp_offset": arch.effective_c_base_exp_offset() if arch.scheme in ("a5_mxfp8", "deepseek_v3_a5") else None,
+        "c_base_exp_offset": arch.effective_c_base_exp_offset() if arch.scheme in THREE_STAGE_SCHEMES else None,
         "zero_participates_in_intra_alignment": arch.zero_participates_in_intra_alignment,
         "zero_participates_in_group_alignment": arch.zero_participates_in_group_alignment,
         "bypass_c_when_partial_zero": arch.bypass_c_when_partial_zero,
@@ -615,22 +624,20 @@ def _debug_case(case, prepared, reference, baseline, output, context, config, de
                 raise AssertionError(f"{case}: DeepSeek-V3 A5 debug 与 batch 位模式不同")
             if base_trace["output_fp32"].view(np.uint32) != np.float32(baseline[row, col]).view(np.uint32):
                 raise AssertionError(f"{case}: DeepSeek-V3 A5 精确基线 debug 与 batch 位模式不同")
-    elif arch.scheme == "a5_mxfp8":
-        trace = simulate_one_a5_output(a[row], sa[row], b[:, col], sb[:, col], arch, config.debug_block, fp8_format=fp8_format)
-        base_trace = simulate_one_a5_output(a[row], sa[row], b[:, col], sb[:, col], baseline_architecture, config.debug_block, fp8_format=fp8_format)
-        if config.check_debug_with_batch:
-            if trace["output_fp32"].view(np.uint32) != np.float32(output[row, col]).view(np.uint32):
-                raise AssertionError(f"{case}: A5 debug 与 batch 位模式不同")
-            if base_trace["output_fp32"].view(np.uint32) != np.float32(baseline[row, col]).view(np.uint32):
-                raise AssertionError(f"{case}: A5 精确基线 debug 与 batch 位模式不同")
     else:
-        trace = simulate_one_b200_output(a[row], sa[row], b[:, col], sb[:, col], arch, config.debug_block, fp8_format=fp8_format)
-        base_trace = simulate_one_b200_output(a[row], sa[row], b[:, col], sb[:, col], baseline_architecture, config.debug_block, fp8_format=fp8_format)
+        scalar = {
+            "a5_mxfp8": simulate_one_a5_output,
+            "a6_mxfp8": simulate_one_a6_output,
+            "b200_mxfp8": simulate_one_b200_output,
+        }[arch.scheme]
+        operands = (a[row], sa[row], b[:, col], sb[:, col])
+        trace = scalar(*operands, arch, config.debug_block, fp8_format=fp8_format)
+        base_trace = scalar(*operands, baseline_architecture, config.debug_block, fp8_format=fp8_format)
         if config.check_debug_with_batch:
             if trace["output_fp32"].view(np.uint32) != np.float32(output[row, col]).view(np.uint32):
-                raise AssertionError(f"{case}: B200 debug 与 batch 位模式不同")
+                raise AssertionError(f"{case}: {arch.scheme} debug 与 batch 位模式不同")
             if base_trace["output_fp32"].view(np.uint32) != np.float32(baseline[row, col]).view(np.uint32):
-                raise AssertionError(f"{case}: B200 精确基线 debug 与 batch 位模式不同")
+                raise AssertionError(f"{case}: {arch.scheme} 精确基线 debug 与 batch 位模式不同")
 
     measured = apply_writeback([trace["output"], base_trace["output"]], config.writeback_format)
     measured_ref = float(context.reference[row, col])
@@ -655,12 +662,17 @@ def _debug_case(case, prepared, reference, baseline, output, context, config, de
                   f"E={item['source_E']} P={item['source_frac_bits']} common_E={item['common_E']} "
                   f"shift={item['shift']} lost={item['lost_bits']} aligned_M={item['aligned_M']}")
     if config.print_debug_rounds and focus:
+        for r in focus.get("rounds", ()):
+            print(f"  round {r['round']}: E={r['common_E']}, M={r['M0']} + {r['M1']} + "
+                  f"{r['previous_M']} = {r['sum_M']}, grid=2**{r['grid_lsb_exponent']}")
         print(f"  sum: M={focus['sum_M']}, grid=2**{focus['grid_lsb_exponent']}; C={focus['C_after_bits']}")
     if config.save_results:
         prefix = destination / "debug" / safe_key(case)
         write_json(prefix.with_suffix(".json"), trace)
         if focus and focus.get("operands"):
             write_csv(prefix.parent / (prefix.name + "_operands.csv"), focus["operands"])
+        if focus and focus.get("rounds"):
+            write_csv(prefix.parent / (prefix.name + "_rounds.csv"), focus["rounds"])
         write_csv(prefix.parent / (prefix.name + "_blocks.csv"), trace["block_history"])
     return trace
 
@@ -716,7 +728,9 @@ def _prepare_case_operands(case, X, Y, arch: ArchConfig, fp8_format: str, *,
             "reference_dtype": ref_dtype, "dequant_dtype": ref_dtype, "input_dtype": input_dtype,
             "left_zero_block_pct": None, "right_zero_block_pct": None,
         }
-    if arch.scheme in ("a5_mxfp8", "b200_mxfp8"):
+    if arch.scheme in MXFP8_SCHEMES:
+        if arch.scheme == "a6_mxfp8":
+            _check_a6(arch, fp8_format)
         X_pad, _ = pad_matrix_zeros(X, row_align=1, col_align=BLOCK_K)
         Y_pad, _ = pad_matrix_zeros(Y, row_align=BLOCK_K, col_align=1)
         a, sa = quantize_bf16_to_mxfp8(
@@ -778,6 +792,9 @@ def _simulate_for_scheme(prepared, architecture: ArchConfig, fp8_format: str):
     if architecture.scheme == "a5_mxfp8":
         out = simulate_a5_matmul(a, sa, b, sb, architecture, fp8_format=fp8_format)
         return out.astype(np.float64), out
+    if architecture.scheme == "a6_mxfp8":
+        out = simulate_a6_matmul(a, sa, b, sb, architecture, fp8_format=fp8_format)
+        return out.astype(np.float64), out
     if architecture.scheme == "b200_mxfp8":
         out = simulate_b200_matmul(a, sa, b, sb, architecture, fp8_format=fp8_format)
         return out.astype(np.float64), out
@@ -820,8 +837,8 @@ def run_experiment(config, *, input_batch=None):
         "writeback_dtype": writeback_dtype,
         "writeback_format": config.writeback_format,
         "zero_block_scale_mode": arch_default.zero_block_scale_mode,
-        "c_base_exp_offset": arch_default.effective_c_base_exp_offset() if arch_default.scheme in ("a5_mxfp8", "deepseek_v3_a5") else None,
-        "tail_policy": "zero_pad",
+        "c_base_exp_offset": arch_default.effective_c_base_exp_offset() if arch_default.scheme in THREE_STAGE_SCHEMES else None,
+        "tail_policy": input_batch.metadata.get("tail_policy", "zero_pad") if input_batch is not None else "zero_pad",
         "bin_mode": config.bin_mode,
         "configuration": config,
         "baseline_architecture": baseline_architecture,
@@ -1031,8 +1048,8 @@ def run_experiment(config, *, input_batch=None):
                     context, config, destination, baseline_architecture=baseline_architecture, fp8_format=fp8_format,
                 ))
             elif config.full_bit_sweep:
-                if arch_default.scheme in ("a5_mxfp8", "deepseek_v3_a5"):
-                    cand_tuples = config.a5_candidates or (
+                if arch_default.scheme in THREE_STAGE_SCHEMES:
+                    cand_tuples = config.three_stage_candidates or (
                         (arch_default.intra_frac_bits, arch_default.inter_frac_bits, arch_default.c_align_frac_bits),
                     )
                     sweep_archs = [

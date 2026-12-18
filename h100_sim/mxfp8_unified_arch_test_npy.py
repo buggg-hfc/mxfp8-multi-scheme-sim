@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""v6：顺序仿真多份 .npy 数据与五套端到端方案；尾块统一补 0 对齐，不丢弃尾部。"""
+"""v6：顺序仿真多份 .npy 数据与六套端到端方案；默认保留尾块并统一补 0 对齐。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -40,8 +40,9 @@ DATASET_NAMES = (
 INPUT_FILES = {"W": "W.npy", "A": "A.npy", "dA": "dA.npy"}
 # 按 case 指定两个原始 .npy 的 K 轴。0 为第一维，1 为第二维。
 # M/N 取转置后左矩阵的前 M 行、右矩阵的前 N 列。None 表示取整维。
-# 尾块不再丢弃：保留完整原始 M/N/K，在各方案量化阶段按各自粒度补 0 对齐（H100/A5/B200 对齐 32，DeepSeek-V3/DeepSeek-V3 A5 对齐 128），
-# 并在计算误差指标前裁回原 (M, N)，确保五套方案共享同一未量化真值 R0 = X @ Y。
+# K 可选，默认使用完整 K。zero_pad 保留尾块，drop_block32 复现旧 A6 入口。
+# 在量化前统一选取 K 前缀，所有方案与 R0 使用同一对输入。
+K_TAIL_POLICY = "zero_pad"
 CASE_INPUTS = {
     "A*W":  {"left_k_axis": 1, "right_k_axis": 0, "M": None, "N": None},
     "W*dA": {"left_k_axis": 1, "right_k_axis": 1, "M": None, "N": None},
@@ -120,7 +121,7 @@ def _sample_count(case, axis, requested, available):
     return requested
 
 
-def _prepare_case(case, sources):
+def _prepare_case(case, sources, *, tail_policy="zero_pad"):
     options = CASE_INPUTS[case]
     left_name, right_name = CASE_OPERANDS[case]
     left_axis = options.get("left_k_axis")
@@ -144,36 +145,45 @@ def _prepare_case(case, sources):
 
     M = _sample_count(case, "M", options.get("M"), left.shape[0])
     N = _sample_count(case, "N", options.get("N"), right.shape[1])
-    X = _simulation_values(left[:M, :original_k], f"{case} 的 {left_name}")
-    Y = _simulation_values(right[:original_k, :N], f"{case} 的 {right_name}")
-    pad_32 = (-original_k) % BLOCK_K
-    pad_tile = (-original_k) % DEEPSEEK_V3_TILE_K
+    requested_k = _sample_count(case, "K", options.get("K"), original_k)
+    k = requested_k if tail_policy == "zero_pad" else requested_k - requested_k % BLOCK_K
+    if not k:
+        raise ValueError(f"{case} 的 K={requested_k} 不足一个完整 32 项块，无法使用 drop_block32")
+    X = _simulation_values(left[:M, :k], f"{case} 的 {left_name}")
+    Y = _simulation_values(right[:k, :N], f"{case} 的 {right_name}")
+    pad_32 = (-k) % BLOCK_K
+    pad_tile = (-k) % DEEPSEEK_V3_TILE_K
     audit = {
         "left_tensor": left_name, "right_tensor": right_name,
         "left_k_axis": left_axis, "right_k_axis": right_axis,
         "left_transposed": left_axis == 0, "right_transposed": right_axis == 1,
-        "M": M, "N": N, "K": original_k, "K_original": original_k, "K_dropped": 0,
-        "tail_policy": "zero_pad",
+        "M": M, "N": N, "K": k, "K_original": original_k, "K_dropped": original_k - k,
+        "K_before_block_trim": requested_k, "K_tail_dropped": requested_k - k,
+        "tail_policy": tail_policy,
         "block_k": BLOCK_K,
         "K_pad_for_block32": pad_32,
         "K_pad_for_tile_k": pad_tile,
         "X": _matrix_audit(X), "Y": _matrix_audit(Y),
     }
-    if pad_32 or pad_tile:
+    if k != original_k or pad_32 or pad_tile:
         print(
-            f"{case}：保留完整原始 K={original_k}（尾块不丢弃；按 32 补 {pad_32} 个 0，按 {DEEPSEEK_V3_TILE_K} 补 {pad_tile} 个 0）",
+            f"{case} K={original_k}，选取 {requested_k} 项，{tail_policy} 后保留 {k} 项，"
+            f"按 32 补 {pad_32} 个 0，按 {DEEPSEEK_V3_TILE_K} 补 {pad_tile} 个 0",
             flush=True,
         )
     return (X, Y), audit
 
 
-def load_npy_inputs(cases=tuple(CASE_OPERANDS), *, input_dir=None):
+def load_npy_inputs(cases=tuple(CASE_OPERANDS), *, input_dir=None, tail_policy=None):
+    tail_policy = K_TAIL_POLICY if tail_policy is None else tail_policy
+    if tail_policy not in ("zero_pad", "drop_block32"):
+        raise ValueError("K_TAIL_POLICY 须为 zero_pad 或 drop_block32")
     folder = Path(INPUT_DIR if input_dir is None else input_dir).expanduser()
     directory = (Path(__file__).resolve().parent / folder).resolve()
     metadata = {
         "scenario": "npy", "kind": "npy", "seed": None,
         "package_version": PACKAGE_VERSION,
-        "tail_policy": "zero_pad",
+        "tail_policy": tail_policy,
         "dataset": directory.name, "input_dir": directory,
         "input_rounding": "FP32 to BF16 RNE" if ROUND_INPUT_TO_BF16 else "FP32 values",
         "cases": {},
@@ -188,14 +198,14 @@ def load_npy_inputs(cases=tuple(CASE_OPERANDS), *, input_dir=None):
                 raw = _load_matrix(name, path)
                 sources[name] = raw
                 metadata[name] = {"path": path, "file_shape": raw.shape, "file_dtype": str(raw.dtype)}
-        operands[case], metadata["cases"][case] = _prepare_case(case, sources)
+        operands[case], metadata["cases"][case] = _prepare_case(case, sources, tail_policy=tail_policy)
     return NpyInputBatch(operands, metadata)
 
 
 def main():
     scheme_configs = build_scheme_configs(file_inputs=True)
     schemes_str = ", ".join(scheme_configs)
-    print(f"多方案统一 NPY 仿真 {PACKAGE_VERSION}（尾块补 0 对齐）| 启用方案：{schemes_str}", flush=True)
+    print(f"多方案统一 NPY 仿真 {PACKAGE_VERSION}（K 尾块策略 {K_TAIL_POLICY}）| 启用方案：{schemes_str}", flush=True)
     first_cfg = next(iter(scheme_configs.values()))
     input_root = (Path(__file__).resolve().parent / Path(INPUT_DIR).expanduser()).resolve()
     results = {}
