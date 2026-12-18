@@ -5,7 +5,7 @@
   - 严格采用 -std=c99 -O3 -fno-fast-math -ffp-contract=off -fopenmp，兼容 GCC 5.4+ 与 Python 3.8+。
   - 仅在输出坐标 (m, n) 上 OpenMP 并行，每格沿 K 维累加顺序与原 Python/NumPy 完全一致。
   - 极端大指数跨度（>125 bit）自动置位 fallback 标志，仅对该坐标回退原 Python 任意精度整数路径。
-  - 首次加载自动执行五套方案微型逐 bit 自检（uint32 / uint64），差 1 bit 立即报错；无 gcc 时自动回退纯 Python。
+  - 首次加载自动执行六套方案微型逐 bit 自检（uint32 / uint64），差 1 bit 立即报错；无 gcc 时自动回退纯 Python。
 """
 from __future__ import annotations
 
@@ -111,6 +111,13 @@ def _configure_signatures(lib):
     ]
     lib.sim_a5_c.restype = ctypes.c_int
 
+    lib.sim_a6_c.argtypes = [
+        _I8_P, _I8_P, _I8_P, _I8_P, _I16_P, _I16_P,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        *([ctypes.c_int] * 8), _U32_P, _U8_P,
+    ]
+    lib.sim_a6_c.restype = ctypes.c_int
+
     lib.sim_b200_c.argtypes = [
         _I8_P, _I8_P, _I8_P, _I8_P, _I64_P, _I64_P, _I16_P, _I16_P,
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
@@ -209,7 +216,7 @@ def load_c_kernel(*, run_self_test=True):
 
 
 def verify_c_kernel_bit_exact():
-    """在含全零块、次正规、离群值与极小数的测试矩阵上，逐 bit 校验全部五套方案。"""
+    """在含全零块、次正规、离群值与极小数的测试矩阵上，逐 bit 校验全部六套方案。"""
     global _SELF_TEST_DONE
     if _SELF_TEST_DONE or _LIB is None:
         return
@@ -220,7 +227,7 @@ def verify_c_kernel_bit_exact():
     )
     from mxfp8_unified_arch_sim import (
         ArchConfig,
-        _simulate_a5_matmul_py,
+        _simulate_a5_matmul_py, _simulate_a6_matmul_py,
         _simulate_b200_matmul_py,
         _simulate_deepseek_v3_a5_matmul_py,
         _simulate_deepseek_v3_matmul_py,
@@ -311,6 +318,16 @@ def verify_c_kernel_bit_exact():
         if not np.array_equal(py_o.view(np.uint32), c_o.view(np.uint32)):
             raise RuntimeError(f"C 内核自检失败：a5_mxfp8 {cfg.width_label()} 与 Python 位模式不一致")
 
+    for cfg in (
+        ArchConfig(scheme="a6_mxfp8"),
+        ArchConfig(scheme="a6_mxfp8", c_rounding="align_then_rne", zero_participates_in_group_alignment=False),
+        ArchConfig(scheme="a6_mxfp8", intra_frac_bits=None, inter_frac_bits=None, c_align_frac_bits=None),
+    ):
+        py_o = _simulate_a6_matmul_py(a3, sa3, b3, sb3, cfg)
+        c_o = run_a6_c(a3, sa3, b3, sb3, cfg, "e4m3", num_threads=2)
+        if not np.array_equal(py_o.view(np.uint32), c_o.view(np.uint32)):
+            raise RuntimeError(f"C 内核自检失败：a6_mxfp8 {cfg.width_label()} 与 Python 位模式不一致")
+
     # 4. B200 MXFP8 (P=25/None, rne/rz, zero_in_align True/False)
     for P, rnd, zalign in ((25, "rne", True), (25, "rne", False), (25, "rz", False), (None, "rne", True)):
         cfg = ArchConfig(scheme="b200_mxfp8", scale_format="e8m0", align_frac_bits=P,
@@ -323,7 +340,7 @@ def verify_c_kernel_bit_exact():
 
     _SELF_TEST_DONE = True
     mode = f"OpenMP {get_num_threads()} 线程" if _LIB_OPENMP else "单线程 C"
-    print(f"[C/OpenMP 加速] 内核就绪（{mode}，五套方案逐 bit 自检通过）", flush=True)
+    print(f"[C/OpenMP 加速] 内核就绪（{mode}，六套方案逐 bit 自检通过）", flush=True)
 
 
 def _ptr(arr, ptr_type):
@@ -530,6 +547,39 @@ def run_a5_c(A_fp8, A_sc, B_fp8, B_sc, config, fmt, *, num_threads=None):
             bits = tr["output_fp32"].view(np.uint32)
             out_bits[m, n] = np.uint32(0) if (bits & np.uint32(0x7FFFFFFF)) == 0 else bits
     return out_bits.view(np.float32)
+
+
+def run_a6_c(A_fp8, A_sc, B_fp8, B_sc, config, fmt, *, num_threads=None):
+    from mxfp8_unified_arch_sim import _check_a6
+    _check_a6(config, fmt)
+    lib = load_c_kernel(run_self_test=False)
+    m3, exp, _ = _C_LUTS["e4m3"]
+    M, K = A_fp8.shape
+    N = B_fp8.shape[1]
+    widths = (config.intra_frac_bits, config.inter_frac_bits, config.c_align_frac_bits)
+    rounding = {"align_rtz_then_rne": 0, "align_then_rne": 1, "single_rne": 2}
+    bt = np.ascontiguousarray(B_fp8.T)
+    arrays = [np.ascontiguousarray(x) for x in (m3[A_fp8], exp[A_fp8], m3[bt], exp[bt])]
+    sa = np.ascontiguousarray(decode_e8m0_exponents(A_sc), dtype=np.int16)
+    sb = np.ascontiguousarray(decode_e8m0_exponents(B_sc).T, dtype=np.int16)
+    out = np.empty((M, N), dtype=np.uint32)
+    fallback = np.zeros((M, N), dtype=np.uint8)
+    rc = lib.sim_a6_c(
+        *(_ptr(x, _I8_P) for x in arrays), _ptr(sa, _I16_P), _ptr(sb, _I16_P),
+        M, N, K, *(-1 if f is None else f for f in widths), rounding[config.c_rounding],
+        int(config.zero_participates_in_group_alignment), int(config.bypass_c_when_partial_zero),
+        int(config.include_zero_in_c_alignment), get_num_threads(num_threads),
+        _ptr(out, _U32_P), _ptr(fallback, _U8_P),
+    )
+    if rc != 0:
+        raise OverflowError("FP32 C RNE overflow to Inf")
+    if np.any(fallback):
+        from mxfp8_unified_debug import simulate_one_a6_output
+        for idx in np.flatnonzero(fallback):
+            m, n = divmod(int(idx), N)
+            trace = simulate_one_a6_output(A_fp8[m], A_sc[m], bt[n], B_sc[:, n], config)
+            out[m, n] = trace["output_fp32"].view(np.uint32)
+    return out.view(np.float32)
 
 
 def run_b200_c(A_fp8, A_sc, B_fp8, B_sc, config, fmt, *, num_threads=None):

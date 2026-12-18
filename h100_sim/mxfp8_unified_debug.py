@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Independent scalar paths for all 5 schemes: H100 Tensor FP8, DeepSeek-V3 FP8, DeepSeek-V3 A5, A5 MXFP8, B200 MXFP8."""
+"""Independent scalar paths for all 6 schemes: H100 Tensor FP8, DeepSeek-V3 FP8, DeepSeek-V3 A5, A5 MXFP8, A6 MXFP8, B200 MXFP8."""
 from __future__ import annotations
 
 from fractions import Fraction
@@ -740,3 +740,137 @@ def diagnose_b200_zero_alignment(A_fp8, A_sc, B_fp8, B_sc, config=None, *, fp8_f
         "all_zero_prod_block_changed_c_count": changed_c_count,
         "all_zero_prod_block_zeroed_c_count": zeroed_c_count,
     }
+
+
+# A6 diagnostic reference. A pair of minimum nonzero E4M3 values and minimum
+# E8M0 scales has weight 2**(-9-9-127-127). All stages use this integer unit.
+_A6_UNIT = -272
+
+
+def _a6_snap(value, grid, *, rne=False):
+    """Round signed integer units on a grid without signed right-shift bias."""
+    drop = grid - _A6_UNIT
+    if drop <= 0:
+        return value
+    kept, lost = divmod(abs(value), 1 << drop)
+    if rne:
+        halfway = 1 << (drop - 1)
+        if lost > halfway or (lost == halfway and kept & 1):
+            kept += 1
+    return (-kept if value < 0 else kept) << drop
+
+
+def _a6_align(inputs, width, include_zero, *, rne=False):
+    """Return common E, grid, and aligned values in the original integer unit."""
+    e = max((ex for val, ex in inputs if val or include_zero), default=0)
+    grid = _A6_UNIT if width is None else e - width
+    return e, grid, [_a6_snap(val, grid, rne=rne) for val, _ in inputs]
+
+
+def _a6_grid_m(value, grid):
+    return value >> (grid - _A6_UNIT) if grid >= _A6_UNIT else value << (_A6_UNIT - grid)
+
+
+def simulate_one_a6_output(a_codes, a_scale_codes, b_codes, b_scale_codes,
+                           config=None, focus_block=0, *, fp8_format="e4m3"):
+    """Independent A6 integer model. Keep all four rounds and check loss closure."""
+    from mxfp8_unified_arch_sim import _check_a6, default_a6_config
+    cfg = config or default_a6_config()
+    _check_a6(cfg, fp8_format)
+    a, b = np.asarray(a_codes), np.asarray(b_codes)
+    if a.ndim != 1 or b.shape != a.shape or not a.size or a.size % BLOCK_K:
+        raise ValueError("Scalar input vectors must have equal positive lengths divisible by 32")
+    decode_fp8_values(a, "e4m3")
+    decode_fp8_values(b, "e4m3")
+    sa = decode_e8m0_exponents(a_scale_codes).ravel()
+    sb = decode_e8m0_exponents(b_scale_codes).ravel()
+    if sa.size != a.size // BLOCK_K or sb.size != sa.size:
+        raise ValueError("E8M0 scale length must match K // 32")
+    if not 0 <= focus_block < sa.size:
+        raise ValueError("DEBUG_BLOCK out of range")
+
+    zeros = cfg.zero_participates_in_group_alignment
+    losses = dict(intra=0, inter=0, c=0, fp32=0, abs_sum=0)
+    history, focus = [], None
+    ref = c_units = bypass_count = 0
+    C = np.float32(0)
+
+    def align(stage, inputs, width, use_zero=zeros, *, rne=False):
+        e, grid, values = _a6_align(inputs, width, use_zero, rne=rne)
+        for (old, _), new in zip(inputs, values):
+            losses[stage] += new - old
+            losses["abs_sum"] += abs(new - old)
+        return e, grid, values
+
+    for block in range(sa.size):
+        start = block * BLOCK_K
+        se = int(sa[block]) + int(sb[block])
+        groups, operands, rounds = [], [], []
+        for g in range(8):
+            products = []
+            for k in range(start + 4*g, start + 4*g + 4):
+                m, e, _ = multiply_one_element(a[k], b[k])
+                e += se
+                # For subnormals the normalized mantissa has trailing zeroes.
+                shift = e - 6 - _A6_UNIT
+                v, remainder = divmod(m << max(shift, 0), 1 << max(-shift, 0))
+                if remainder:
+                    raise AssertionError("Inexact conversion to A6 product units")
+                ref += v
+                products.append((v, e))
+            ge, grid, aligned = align("intra", products, cfg.intra_frac_bits)
+            groups.append((sum(aligned), ge))
+            if block == focus_block:
+                for j, ((v, e), val) in enumerate(zip(products, aligned)):
+                    shift = e - 6 - grid
+                    raw = _a6_grid_m(v, e - 6)
+                    operands.append(dict(source="product", element_index=start + 4*g + j, group=g,
+                        source_M=raw, source_E=e, source_frac_bits=6, common_E=ge, shift=shift,
+                        lost_bits=abs(raw) % (1 << max(0, -shift)), aligned_M=_a6_grid_m(val, grid)))
+
+        acc = None
+        for r in range(4):
+            pair = groups[2*r:2*r+2]
+            inputs = pair if acc is None else pair + [acc]
+            e, grid, terms = align("inter", inputs, cfg.inter_frac_bits)
+            if block == focus_block:
+                rounds.append(dict(round=r+1, group0=2*r, group1=2*r+1,
+                    E0=pair[0][1], E1=pair[1][1], previous_E=None if acc is None else acc[1],
+                    common_E=e, grid_lsb_exponent=grid, M0=_a6_grid_m(terms[0], grid),
+                    M1=_a6_grid_m(terms[1], grid), previous_M=_a6_grid_m(terms[2], grid) if r else 0,
+                    sum_M=_a6_grid_m(sum(terms), grid)))
+            acc = (sum(terms), e)
+
+        old = C
+        bypass = cfg.bypass_c_when_partial_zero and acc[0] == 0
+        if bypass:
+            bypass_count += 1
+            common, grid, total = None, _A6_UNIT, c_units
+        else:
+            ce = abs(c_units).bit_length() - 1 + _A6_UNIT if c_units else 0
+            width = None if cfg.c_rounding == "single_rne" else cfg.c_align_frac_bits
+            common, grid, aligned = align("c", [acc, (c_units, ce)], width,
+                cfg.include_zero_in_c_alignment, rne=cfg.c_rounding == "align_then_rne")
+            total = sum(aligned)
+            fp_grid = max(abs(total).bit_length() - 24 + _A6_UNIT, -149)
+            c_units = _a6_snap(total, fp_grid, rne=True)
+            if abs(c_units).bit_length() - 1 + _A6_UNIT >= 128:
+                raise OverflowError("FP32 C RNE overflow to Inf")
+            losses["fp32"] += c_units - total
+            C = np.float32(-0.0 if not c_units and total < 0 else c_units * (2.0 ** _A6_UNIT))
+        record = dict(block_index=block, k_start=start, scale_e=se, partial_E=acc[1],
+            E_max=common, grid_lsb_exponent=grid, sum_M=_a6_grid_m(total, grid),
+            c_bypassed=bypass, C_before=float(old), C_after=float(C),
+            C_before_bits=f"0x{old.view(np.uint32):08X}", C_after_bits=f"0x{C.view(np.uint32):08X}")
+        history.append(record)
+        if block == focus_block:
+            focus = dict(record, operands=operands, rounds=rounds,
+                fp32_rounding=None if bypass else _rounding_detail(record["sum_M"], grid, "rne", "fp32"))
+
+    if c_units - ref != sum(losses[k] for k in ("intra", "inter", "c", "fp32")):
+        raise AssertionError("A6 stage errors do not sum to the final error")
+    return dict(scheme=cfg.scheme, output=np.float64(C), output_fp32=C, fp8_format="e4m3",
+        accumulator_format="FP32", ref_exact=ref * power_of_two(_A6_UNIT),
+        error_exact=(c_units - ref) * power_of_two(_A6_UNIT), unit_exponent=_A6_UNIT,
+        stage_errors_units=losses, n_c_bypassed=bypass_count, n_c_updated=sa.size-bypass_count,
+        focus_trace=focus, block_history=history)

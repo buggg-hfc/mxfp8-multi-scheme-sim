@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v6: 适配多方案（H100 / DeepSeek-V3 / DeepSeek-V3 A5 / A5 / B200）及单点位宽/A5 组合位宽绘图。"""
+"""v6: 适配多方案（H100 / DeepSeek-V3 / DeepSeek-V3 A5 / A5 / A6 / B200）及单点位宽/三级组合位宽绘图。"""
 from collections import defaultdict
 from pathlib import Path
 import numpy as np
@@ -22,7 +22,7 @@ def _rounding_labels(row, config):
     scheme = row.get("scheme") or config.architecture.scheme
     if scheme == "b200_mxfp8":
         mode = row.get("fp32_rounding") or config.architecture.fp32_rounding
-    elif scheme in ("a5_mxfp8", "deepseek_v3_a5"):
+    elif scheme in ("a5_mxfp8", "a6_mxfp8", "deepseek_v3_a5"):
         mode = "rne"
     else:
         mode = row.get("fp22_rounding") or config.architecture.fp22_rounding
@@ -81,7 +81,7 @@ def plot_sweeps(rows, summaries, config, output_dir):
         case_labels = {case: case for case in by_case}
     caption = (
         f"{input_label} | {scheme_label} | Scale={scale_label}\n"
-        f"R=dequant FP32 @ | Candidate {acc_name} {mode} | B=exact alignment + {baseline_mode}"
+        f"R=dequant {config.reference_dtype.upper()} @ | Candidate {acc_name} {mode} | B=exact alignment + {baseline_mode}"
     )
 
     for bundle, metrics in bundles.items():
@@ -204,7 +204,7 @@ def plot_contributions(rows, config, output_dir):
             ax.grid(axis="y", alpha=.2)
         fig.suptitle(
             f"{_matrix_dimensions(case_row)} | {scheme_label} | Scale={scale_label}\n"
-            f"Both metrics vs R=dequant FP32 @ | Candidate {mode} | Baseline {baseline_mode}",
+            f"Both metrics vs R=dequant {config.reference_dtype.upper()} @ | Candidate {mode} | Baseline {baseline_mode}",
             fontsize=9,
         )
         fig.tight_layout(rect=(0, 0, 1, .86))

@@ -7,7 +7,7 @@
   2. DeepSeek-V3 Tile（1x128 / 128x1 / 128x128）：支持 FP32 scale（默认）与 E8M0 scale；
      不足整块的边缘支持补 0 对齐。
   3. MXFP8 Block32：沿 K 轴每 32 元素 1 个 E8M0 scale（s = 2**ceil(log2(amax_block / max_fp8))，
-     指数裁剪到 [-127, 127]，全零块 s = 1），与 A5 / A6 / B200 逐字节一致。
+     指数裁剪到 [-127, 127]）。全零块编码由 zero_block_scale_mode 选择 0x7F 或 0x00。
 
 元素均采用 RNE（ties-to-even）与有限饱和，支持 E4M3FN 与 E5M2。
 """

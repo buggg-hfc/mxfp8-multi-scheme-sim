@@ -42,6 +42,7 @@ from mxfp8_quant import (
 from mxfp8_unified_arch_sim import (
     ArchConfig,
     default_a5_config,
+    default_a6_config,
     default_arch_config,
     default_b200_config,
     default_deepseek_v3_a5_config,
@@ -254,7 +255,7 @@ def test_issue1_direct_bf16_writeback():
 
 def test_issue1_fp64_reference_and_same_rounding_baseline():
     assert DEFAULT_REFERENCE_DTYPE == "fp64"
-    for scheme in ("h100_tensor_fp8", "deepseek_v3_fp8", "deepseek_v3_a5", "a5_mxfp8", "b200_mxfp8"):
+    for scheme in ("h100_tensor_fp8", "deepseek_v3_fp8", "deepseek_v3_a5", "a5_mxfp8", "a6_mxfp8", "b200_mxfp8"):
         cfg = build_config(scheme)
         assert cfg.reference_dtype == "fp64", f"{scheme} default reference_dtype should be fp64"
 
@@ -319,7 +320,7 @@ def test_issue1_end_to_end_experiment_and_results_parser():
         batch = InputBatch(f"tiny_{ref_dt}", W, A, dA, {"dataset": f"tiny_{ref_dt}"})
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "exp_root"
-            for scheme in ("a5_mxfp8", "b200_mxfp8"):
+            for scheme in ("a5_mxfp8", "a6_mxfp8", "b200_mxfp8"):
                 cfg = build_config(scheme, file_inputs=True, reference_dtype=ref_dt)
                 cfg = replace(cfg, output_root=root / scheme, make_plot=False, save_outputs_npz=False, cpu_threads=2)
                 out = run_experiment(cfg, input_batch=batch)
@@ -353,6 +354,7 @@ def test_issue1_end_to_end_experiment_and_results_parser():
             text = merged_csv.read_text(encoding="utf-8-sig")
             assert expected_quant_label in text, f"Expected {expected_quant_label!r} in {merged_csv}"
             btext = binned_csv.read_text(encoding="utf-8-sig")
+            assert "A6 端到端 MXFP8" in text and "A6 端到端 MXFP8" in btext
             assert expected_quant_label in btext, f"Expected {expected_quant_label!r} in {binned_csv}"
     print("[PASS] test_issue1_end_to_end_experiment_and_results_parser")
 
@@ -524,7 +526,7 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
                     "--rank", "rank_0",
                     "--layers", "layer_00",
                     "--modules", "attn.wq_a",
-                    "--schemes", "a5_mxfp8,b200_mxfp8",
+                    "--schemes", "a5_mxfp8,a6_mxfp8,b200_mxfp8",
                     "--cases", "dA*A",
                     "--reference-dtype", ref_dt,
                     "--writeback-format", wb,
@@ -537,7 +539,7 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
                     "--steps", "step_0001",
                     "--layers", "layer_00",
                     "--modules", "attn.wq_a",
-                    "--schemes", "a5_mxfp8,b200_mxfp8",
+                    "--schemes", "a5_mxfp8,a6_mxfp8,b200_mxfp8",
                     "--reference-dtype", ref_dt,
                     "--writeback-format", wb,
                 ])
@@ -554,6 +556,7 @@ def test_issue1_single_rank_sim_vs_rank_accum_parity():
 
                 assert set(sim_rows.keys()) == set(ra_rows.keys()) == {
                     ("a5_mxfp8", "pure"), ("a5_mxfp8", "e2e"),
+                    ("a6_mxfp8", "pure"), ("a6_mxfp8", "e2e"),
                     ("b200_mxfp8", "pure"), ("b200_mxfp8", "e2e"),
                 }
                 for key in sim_rows:
@@ -673,14 +676,14 @@ def test_rank_accum_without_weights_pt():
                 "--layers", "layer_00",
                 "--modules", "attn.wq_a,ffn.experts.down_proj",
                 "--experts", "0",
-                "--schemes", "a5_mxfp8,b200_mxfp8",
+                "--schemes", "a5_mxfp8,a6_mxfp8,b200_mxfp8",
                 "--reference-dtype", "fp64",
             ])
             runner.run_rank_accum_mode(args)
             with (out_ra / "dsv41_rank_accum_unbiasedness.csv").open(encoding="utf-8-sig") as f:
                 rows = list(csv.DictReader(f))
-            # 2 modules x 2 ranks x 2 schemes x 2 scopes = 16 rows
-            assert len(rows) == 16, f"Expected 16 rows, got {len(rows)}"
+            # 2 modules x 2 ranks x 3 schemes x 2 scopes = 24 rows
+            assert len(rows) == 24, f"Expected 24 rows, got {len(rows)}"
             r2_mods = {(r["module"], r["expert"]) for r in rows if int(r["n_ranks_accum"]) == 2}
             assert r2_mods == {("attn.wq_a", ""), ("ffn.experts.down_proj", "0")}, f"Got {r2_mods}"
     finally:
@@ -951,12 +954,13 @@ def test_issue2_b200_minimal_repros_3way_and_diagnostics():
 
 
 def test_issue3_direct_call_default_parity_all_schemes():
-    # Default config factory check for all 5 schemes
+    # Default config factory check for all 6 schemes
     for scheme, fn in (
         ("h100_tensor_fp8", default_h100_config),
         ("deepseek_v3_fp8", default_deepseek_v3_config),
         ("deepseek_v3_a5", default_deepseek_v3_a5_config),
         ("a5_mxfp8", default_a5_config),
+        ("a6_mxfp8", default_a6_config),
         ("b200_mxfp8", default_b200_config),
     ):
         c_fac = fn()

@@ -3,7 +3,7 @@
 """DeepSeek-V4.1 多步 .pt 数据直读仿真与无偏性分析入口（兼容 BF16 / MXFP8 dump）。
 
 支持三种模式（命令行 --mode 切换，也可直接改顶部默认配置运行）：
-  1. sim       : 读取 bf16/module_dump/step_*/rank_*/layer_*/*.pt，调用 h100_sim 五套方案跑跨步仿真，
+  1. sim       : 读取 bf16/module_dump/step_*/rank_*/layer_*/*.pt，调用 h100_sim 六套方案跑跨步仿真，
                  汇总输出全局与 |R0| 小值分段无偏性总表（CSV + 多 Sheet 中文 XLSX）。
   2. real_traj : 直接对比真机 dump 的 mxfp8/module_dump（按 read_operands 逻辑 E8M0 反量化）
                  与 bf16/module_dump 在 step_0001 -> 0015 -> 0030 上的无偏性漂移（纯归约，分钟级完成）。
@@ -11,8 +11,8 @@
                  输出 1/2/4/8 rank 平均误差衰减曲线，检验是否符合无偏 1/sqrt(R) 规律（0 额外磁盘）。
 
 示例命令（在 .76 上直接跑）：
-  # 1) 快速对比 A5 vs B200 在 step 1/15/30 × 4 个代表层的跨步无偏性（约几分钟）
-  python3 mxfp8_dsv41_pt_runner.py --mode sim --schemes a5_mxfp8,b200_mxfp8
+  # 1) 快速对比 A5、A6 与 B200 在 step 1/15/30 × 4 个代表层的跨步无偏性（约几分钟）
+  python3 mxfp8_dsv41_pt_runner.py --mode sim --schemes a5_mxfp8,a6_mxfp8,b200_mxfp8
 
   # 2) 全 5 套方案 × 全 10 层 × 3 个 step
   python3 mxfp8_dsv41_pt_runner.py --mode sim --layers all --experts all
@@ -671,6 +671,13 @@ def _parse_optional_bool(val: str | None) -> bool | None:
     raise ValueError(f"布尔参数无效：{val!r}")
 
 
+def _parse_a6_widths(raw):
+    fields = [x.strip().lower() for x in raw.split(",")]
+    if len(fields) != 3 or any(x != "exact" and (not x.isdecimal() or int(x) > 40) for x in fields):
+        raise argparse.ArgumentTypeError("A6 须指定三项位宽，每项为 0..40 或 exact")
+    return tuple(None if x == "exact" else int(x) for x in fields)
+
+
 def _apply_cli_arch_overrides(scheme_configs: dict, args) -> dict:
     """将 CLI 消融开关统一应用到 sim 与 rank_accum 的方案配置中。"""
     b200_zalign = _parse_optional_bool(getattr(args, "b200_zero_in_align", None))
@@ -686,6 +693,22 @@ def _apply_cli_arch_overrides(scheme_configs: dict, args) -> dict:
                 arch = replace(arch, zero_participates_in_alignment=b200_zalign)
             if b200_rnd is not None:
                 arch = replace(arch, fp32_rounding=b200_rnd)
+        elif arch.scheme == "a6_mxfp8":
+            opts = {}
+            for flag, field in (
+                ("a6_zero_in_group", "zero_participates_in_group_alignment"),
+                ("a6_bypass_c_when_partial_zero", "bypass_c_when_partial_zero"),
+                ("a6_include_zero_in_c_alignment", "include_zero_in_c_alignment"),
+            ):
+                value = _parse_optional_bool(getattr(args, flag, None))
+                if value is not None:
+                    opts[field] = value
+            if getattr(args, "a6_c_rounding", None) is not None:
+                opts["c_rounding"] = args.a6_c_rounding
+            if getattr(args, "a6_widths", None) is not None:
+                opts.update(zip(("intra_frac_bits", "inter_frac_bits", "c_align_frac_bits"), args.a6_widths))
+                cfg = replace(cfg, a6_candidates=(args.a6_widths,))
+            arch = replace(arch, **opts)
         elif arch.scheme in ("a5_mxfp8", "deepseek_v3_a5"):
             if a5_offset is not None:
                 arch = replace(arch, c_base_exp_offset=a5_offset)
@@ -695,6 +718,23 @@ def _apply_cli_arch_overrides(scheme_configs: dict, args) -> dict:
                 arch = replace(arch, zero_participates_in_group_alignment=a5_zgroup)
         out[key] = replace(cfg, architecture=arch)
     return out
+
+
+def _runner_scheme_configs(args, ref_dtype, zmode):
+    """sim 与 rank_accum 共用方案选择，防止多方案运行时静默跳过未注册的架构。"""
+    configs = build_scheme_configs(
+        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode,
+        writeback_format=getattr(args, "writeback_format", "none"),
+        b200_zero_diagnostics=getattr(args, "b200_zero_diagnostics", False),
+    )
+    if args.schemes != "all":
+        wanted = {s.strip() for s in args.schemes.split(",") if s.strip()}
+        known = set(configs) | {cfg.architecture.scheme for cfg in configs.values()}
+        if not wanted or wanted - known:
+            raise ValueError(f"未匹配到方案 {sorted(wanted - known)}，可选：{sorted(known)}")
+        configs = {key: cfg for key, cfg in configs.items()
+                   if key in wanted or cfg.architecture.scheme in wanted}
+    return _apply_cli_arch_overrides(configs, args)
 
 
 def _write_sim_reports(output_root: Path, all_global: list[dict], all_binned: list[dict]) -> None:
@@ -755,19 +795,7 @@ def run_sim_mode(args) -> None:
     selected_experts = None if args.experts == "all" else tuple(int(x.strip()) for x in args.experts.split(",") if x.strip())
     cases = tuple(x.strip() for x in args.cases.split(",") if x.strip())
 
-    all_scheme_cfgs = build_scheme_configs(
-        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode,
-        writeback_format=getattr(args, "writeback_format", "none"),
-        b200_zero_diagnostics=getattr(args, "b200_zero_diagnostics", False),
-    )
-    if args.schemes == "all":
-        scheme_configs = all_scheme_cfgs
-    else:
-        wanted = [s.strip() for s in args.schemes.split(",") if s.strip()]
-        scheme_configs = {k: v for k, v in all_scheme_cfgs.items() if k in wanted or v.architecture.scheme in wanted}
-        if not scheme_configs:
-            raise ValueError(f"未匹配到方案 {wanted}，可选：{list(all_scheme_cfgs)}")
-    scheme_configs = _apply_cli_arch_overrides(scheme_configs, args)
+    scheme_configs = _runner_scheme_configs(args, ref_dtype, zmode)
 
     print(
         f"[DSV4.1 多步无偏性仿真] bf16_root={bf16_root}\n"
@@ -1125,19 +1153,7 @@ def run_rank_accum_mode(args) -> None:
     modules = tuple(x.strip() for x in args.modules.split(",") if x.strip())
     selected_experts = None if args.experts == "all" else tuple(int(x.strip()) for x in args.experts.split(",") if x.strip())
 
-    all_scheme_cfgs = build_scheme_configs(
-        file_inputs=True, reference_dtype=ref_dtype, zero_block_scale_mode=zmode,
-        writeback_format=getattr(args, "writeback_format", "none"),
-        b200_zero_diagnostics=getattr(args, "b200_zero_diagnostics", False),
-    )
-    if args.schemes == "all":
-        scheme_configs = all_scheme_cfgs
-    else:
-        wanted = [s.strip() for s in args.schemes.split(",") if s.strip()]
-        scheme_configs = {k: v for k, v in all_scheme_cfgs.items() if k in wanted or v.architecture.scheme in wanted}
-        if not scheme_configs:
-            raise ValueError(f"未匹配到方案 {wanted}，可选：{list(all_scheme_cfgs)}")
-    scheme_configs = _apply_cli_arch_overrides(scheme_configs, args)
+    scheme_configs = _runner_scheme_configs(args, ref_dtype, zmode)
 
     first_cfg = next(iter(scheme_configs.values()))
     set_accel_options(enabled=first_cfg.use_c_accel, num_threads=first_cfg.cpu_threads)
@@ -1239,7 +1255,7 @@ def run_rank_accum_mode(args) -> None:
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="DeepSeek-V4.1 多步 .pt 仿真与无偏性分析")
     p.add_argument("--mode", choices=("sim", "real_traj", "rank_accum"), default="sim",
-                   help="运行模式：sim(五方案跨步仿真) / real_traj(真机mxfp8 vs bf16对比) / rank_accum(多rank流式累加)")
+                   help="运行模式：sim(六方案跨步仿真) / real_traj(真机mxfp8 vs bf16对比) / rank_accum(多rank流式累加)")
     p.add_argument("--bf16-root", default=str(DEFAULT_BF16_ROOT), help="bf16/module_dump 路径")
     p.add_argument("--mxfp8-root", default=str(DEFAULT_MXFP8_ROOT), help="mxfp8/module_dump 路径（real_traj 模式用）")
     p.add_argument("--output-root", default=str(DEFAULT_OUTPUT_ROOT), help="结果输出根目录")
@@ -1249,7 +1265,7 @@ def parse_args(argv=None):
     p.add_argument("--modules", default=",".join(DEFAULT_MODULES), help="模块列表（逗号分隔）")
     p.add_argument("--experts", default=",".join(str(x) for x in DEFAULT_EXPERTS), help="MoE 专家索引（逗号分隔或 all，默认 0）")
     p.add_argument("--cases", default=",".join(DEFAULT_CASES), help="计算用例（默认 A*W,W*dA,dA*A）")
-    p.add_argument("--schemes", default="all", help="方案列表（逗号分隔或 all，例如 a5_mxfp8,b200_mxfp8）")
+    p.add_argument("--schemes", default="all", help="方案列表（逗号分隔或 all，例如 a5_mxfp8,a6_mxfp8,b200_mxfp8）")
     p.add_argument("--reference-dtype", choices=("fp64", "fp32"), default=DEFAULT_REFERENCE_DTYPE,
                    help="参考矩阵乘与反量化精度：fp64（默认高精度参考）或 fp32（旧复现口径）")
     p.add_argument("--writeback-format", choices=WRITEBACK_FORMATS, default="none",
@@ -1264,6 +1280,12 @@ def parse_args(argv=None):
                    help="覆盖 B200 零乘积是否参与选阶（不填则沿用默认配置）")
     p.add_argument("--b200-fp32-rounding", choices=("rne", "rz"), default=None,
                    help="覆盖 B200 每块 FP32 舍入模式（不填则沿用默认 rne）")
+    p.add_argument("--a6-widths", type=_parse_a6_widths, metavar="I,G,C",
+                   help="A6 组内、组间、加 C 小数位，如 16,24,27 或 exact,24,27")
+    p.add_argument("--a6-zero-in-group", choices=("true", "false"), help="A6 零值参与组内及四轮选阶")
+    p.add_argument("--a6-bypass-c-when-partial-zero", choices=("true", "false"), help="A6 零 partial 旁路")
+    p.add_argument("--a6-include-zero-in-c-alignment", choices=("true", "false"), help="A6 加 C 时零值参与选阶")
+    p.add_argument("--a6-c-rounding", choices=("align_rtz_then_rne", "align_then_rne", "single_rne"))
     p.add_argument("--a5-zero-in-intra", choices=("true", "false"), default=None,
                    help="覆盖 A5 组内零乘积是否参与选阶（不填则沿用默认配置）")
     p.add_argument("--a5-zero-in-group", choices=("true", "false"), default=None,
