@@ -6,6 +6,7 @@
 
 ```text
 .
+├── HANDOVER.md                                 # 正式交接文档（架构、文件职责、标准操作手册与排错）
 ├── fp8_error_contributions_to_results_H100.py  # 误差归因结果汇总、中文报表与多 Sheet Excel 导出
 └── h100_sim/
     ├── mxfp8_unified_arch_sim.py               # 统一微架构 GEMM 仿真核心
@@ -19,11 +20,15 @@
     ├── mxfp8_unified_arch_test_npy.py          # 批量 .npy 模块仿真入口（Attention + MoE）
     ├── mxfp8_overall.py                        # A5、A6、B200 的全矩阵误差，无分段及无偏性统计
     ├── mxfp8_dsv41_pt_runner.py                # DeepSeek-V4.1 多步 .pt 直读与无偏性评测入口
+    ├── mxfp8_dsv41_report.py                   # 全元素池化汇总、6 表组件汇报 Excel 与 4 张分段柱状图
     ├── mxfp8_inputs.py                         # 输入加载与预处理
     ├── mxfp8_reports.py                        # 报表辅助
     ├── mxfp8_unified_debug.py                  # 逐块调试、B200 零乘积诊断与三路对齐校验工具
     ├── mxfp8_unified_plots.py                  # 误差绘图工具
-    ├── test_issues_regression.py               # Issues #1/#2/#3 三路（Py/C/标量）回归测试集
+    ├── test_issues_regression.py               # 核心三路（Py/C/标量）回归测试集
+    ├── test_a6.py                              # A6 四轮微架构专项单元测试
+    ├── test_overall.py                         # mxfp8_overall.py 轻量入口专项测试
+    ├── test_dsv41_report.py                    # mxfp8_dsv41_report.py 池化、Excel 与绘图测试
     └── data_gen.py                             # 合成测试数据生成
 ```
 
@@ -92,12 +97,13 @@ python3 h100_sim/mxfp8_overall.py --bf16-root /dev/shm/dsv41/bf16/module_dump --
 
 ## 常用运行方式
 
-### 1. 运行回归测试（Py / C / 独立标量三路逐 bit 校验）
+### 1. 运行回归测试（Py / C / 独立标量三路逐 bit 校验与报表测试）
 
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 python3 h100_sim/test_issues_regression.py
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 python3 h100_sim/test_a6.py
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 python3 h100_sim/test_overall.py
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 python3 h100_sim/test_dsv41_report.py
 ```
 
 ### 2. 批量 `.npy` 数据多方案仿真与中文报表导出
@@ -141,7 +147,16 @@ python3 mxfp8_dsv41_pt_runner.py \
 #   --a6-c-rounding {align_rtz_then_rne,align_then_rne,single_rne}
 ```
 
-### 4. 写回、跨方案对比与多 rank 统计
+### 4. 全元素池化汇总、6 表组件汇报 Excel 与分段柱状图
+
+运行 `--mode sim` 时省略 `--no-save-per-run` 以保留各 workload 的 `summary.json`，随后一条命令即可生成中文 7-Sheet 池化汇总（`pooled_all_summary_zh.xlsx`）、按 `qa/qb/down/up_gate` 四组件整理的 6-Sheet 汇报总表（`dsv41_final_report.xlsx`）及 4 张 300 DPI 分段误差柱状图（`fig1..fig4.png`）：
+
+```bash
+python3 h100_sim/mxfp8_dsv41_report.py /dev/shm/dsv41_exp
+# 也可按需单独运行：--mode pooled / --mode report / --mode charts
+```
+
+### 5. 写回、跨方案对比与多 rank 统计
 
 | `--writeback-format` | 统计前对参考和输出执行的操作 |
 |---|---|
@@ -157,4 +172,4 @@ python3 mxfp8_dsv41_pt_runner.py \
 - `--mode rank_accum --steps all --layers all` 按步扫描各 rank 的层目录，对同一专家实际参与的 rank 逐个写回，再用 FP64 累加并求均值。零块比例为累计零块数除以累计块数，允许不同 rank 的 K 不同。`ranks_accum` 记录参与顺序，`rank_x_sha256` 和 `rank_y_sha256` 记录本次加入的输入。单 rank 的 `x_sha256` 和 `y_sha256` 与 `sim` 一致，多 rank 则对每侧按顺序拼接的 `[rank, shape, sha256]` 紧凑 JSON 行（每行含换行符）取 SHA256。
 - `ArchConfig(scheme=...)` 与对应方案工厂使用相同默认值。B200 默认 P=25，A5 默认 I18/G23/C23，A6 默认 I16/G24/C27，零 C 默认不参与选阶。仍可显式设置位宽、`include_zero_in_c_alignment=True` 等参数进行消融。
 
-> 首次运行会在 `h100_sim/` 下自动调用本地 `gcc` 编译 OpenMP 加速动态库（`.so`，已加入 `.gitignore`）。兼容 Python 3.8+ 与 GCC 5.4+。
+> 完整文件职责说明、六大标准操作流程及常见问题排查，请参见 [`HANDOVER.md`](HANDOVER.md)。首次运行会在 `h100_sim/` 下自动调用本地 `gcc` 编译 OpenMP 加速动态库（`.so`，已加入 `.gitignore`）。兼容 Python 3.8+ 与 GCC 5.4+。
